@@ -2,6 +2,8 @@ FROM node:22-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
+# The voice runs on the CPU: skip onnxruntime's GPU (CUDA) download, which 404s and fails the build.
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN npm ci --omit=dev
 COPY server ./server
 COPY public ./public
