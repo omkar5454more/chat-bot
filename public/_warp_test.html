@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>warp test</title><style>body{margin:0;background:#111}#a{position:relative;width:390px;height:700px}.av{position:absolute;inset:0}.av canvas{width:100%;height:100%}</style></head>
+<body><div id="a"></div><button id="go">Speak</button>
+<script src="/avatar.js"></script><script>
+const face={"mouth":[0.509765625,0.5345,0.13],"l":[0.435546875,0.3984375,0.07],"r":[0.583984375,0.3984375,0.07],"chin":0.65625,"lipH":0.012};
+const A=Avatar.create(document.getElementById('a'),{mode:'photo',photo:'/media/3/avatar-85f75b83.jpg',face});
+document.getElementById('go').onclick=()=>{A.speak('/tts/k-0bc1515584c9325879a423e7b5cd6c80d02cfad2.wav',null,{});};
+</script></body></html>

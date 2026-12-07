@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Video assistant</title>
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/embed.css">
+<script type="importmap">{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/","@pixiv/three-vrm":"/vendor/three-vrm/three-vrm.module.min.js"}}</script>
+</head>
+<body>
+<div class="app" id="app">
+  <section class="stage" id="stage" aria-label="Video assistant">
+    <div class="avwrap" id="avwrap"></div>
+    <video id="vid" playsinline preload="metadata" hidden></video>
+    <div class="shade" aria-hidden="true"></div>
+
+    <header class="bar">
+      <div class="id"><span class="dot" aria-hidden="true"></span><div><strong id="hudName">Assistant</strong><small id="hudSub">AI video assistant</small></div></div>
+      <label class="langpick" title="Language"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><select id="lang" aria-label="Language"><option value="auto">Auto</option><option value="en">English</option><option value="hinglish">Hinglish</option><option value="hi">हिन्दी</option></select></label>
+      <button class="icon" id="full" aria-label="Back to full video" title="Full video" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+      <button class="icon" id="human" aria-label="Talk to a real person" title="Talk to a person" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></button>
+      <button class="icon" id="cam" aria-label="Turn on your camera" aria-pressed="false" title="Video call: turn on your camera" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/></svg></button>
+      <button class="icon" id="mute" aria-label="Mute" aria-pressed="false" title="Sound"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="on" d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="off" d="M11 5 6 9H3v6h3l5 4zM22 9l-6 6M16 9l6 6"/></svg></button>
+      <button class="icon" id="close" aria-label="Close" title="Close" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </header>
+
+    <div class="selfview" id="selfview" hidden><video id="selfvid" playsinline muted autoplay></video><span class="camtag"><i></i>Camera on</span><span class="heard" id="heard"></span></div>
+    <ol class="points" id="points" aria-label="Key points" hidden></ol>
+    <p class="cap" id="cap" aria-live="polite"></p>
+    <div class="prog" aria-hidden="true"><i id="progBar"></i></div>
+
+    <div class="choices" id="choices" hidden></div>
+    <div class="stagectl">
+      <button class="pill ghost" id="skip" hidden>Skip to chat</button>
+      <button class="icon" id="stopPlay" aria-label="Stop the video" title="Stop"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg></button>
+      <button class="icon" id="replay" aria-label="Replay" title="Replay" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 12a8 8 0 1 0 2.3-5.6M4 4v4h4"/></svg></button>
+    </div>
+
+    <div class="overlay" id="welcome" hidden>
+      <p class="hello" id="welcomeTitle">Hi there!</p>
+      <p class="sub" id="welcomeSub">Want a quick video tour of this page?</p>
+      <button class="pill big" id="watchTour"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span id="watchLabel">Watch the tour</span></button>
+      <button class="pill ghost" id="justChat">I'll just ask a question</button>
+    </div>
+    <button class="pill big tap" id="tapSound" hidden><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span>Tap to play with sound</span></button>
+  </section>
+
+  <section class="panel">
+    <header class="who"><h1 id="botName">Loading…</h1><p id="botSub"></p></header>
+    <div class="msgs" id="msgs" aria-live="polite"></div>
+    <div class="chips" id="chips"></div>
+    <div class="actions" id="actions" hidden></div>
+    <form class="ask" id="ask">
+      <input id="q" autocomplete="off" placeholder="Ask me anything…" aria-label="Your question" maxlength="600">
+      <button type="button" class="ib" id="mic" aria-label="Speak your question" title="Speak" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8.75" y="2.75" width="6.5" height="11.5" rx="3.25" fill="currentColor" fill-opacity=".12"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3.75M8.75 21.25h6.5"/></svg></button>
+      <button class="ib go" aria-label="Send" title="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+    </form>
+    <p class="fine">AI assistant · answers can be imperfect</p>
+  </section>
+</div>
+<script src="/avatar.js"></script>
+<script src="/embed.js"></script>
+</body>
+</html>

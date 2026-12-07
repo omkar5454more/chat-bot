@@ -1,0 +1,660 @@
+/* Live avatar renderer.
+   mode "animated": an SVG presenter whose mouth follows the voice, character by character,
+                    using the timing data that comes back with the speech audio.
+   mode "video":    your own looping "idle" and "talking" clips, cross-faded while the cloned voice speaks.
+   mode "photo":    a real portrait photo that talks: jaw and lips move with the voice, eyes blink, the head breathes
+                    and nods. Face points come from opts.face (found once in the admin when the photo is uploaded).
+   API: const av = Avatar.create(el, opts); av.speak(url, alignment, {onWord, onEnd}); av.speakText(text, {onWord, onEnd}); av.stop(); av.setMuted(b) */
+(function () {
+  const NS = 'http://www.w3.org/2000/svg';
+  // mouth shapes: w = half width, h = opening, teeth = show upper teeth, round = pucker
+  const SHAPES = {
+    rest: { w: 22, h: 1.5, teeth: 0, round: 0 },
+    A: { w: 24, h: 22, teeth: 1, round: 0 },
+    E: { w: 28, h: 11, teeth: 1, round: 0 },
+    O: { w: 15, h: 17, teeth: 0, round: 1 },
+    M: { w: 21, h: 0, teeth: 0, round: 0 },
+    F: { w: 23, h: 6, teeth: 1, round: 0 },
+    D: { w: 23, h: 10, teeth: 1, round: 0 },
+  };
+  function shapeFor(ch, next) {
+    ch = (ch || '').toLowerCase();
+    if (ch === 't' && next === 'h') return 'D';
+    if ('ah'.includes(ch) && ch) return 'A';
+    if ('eiyæ'.includes(ch) && ch) return 'E';
+    if ('ouwq'.includes(ch) && ch) return 'O';
+    if ('mbp'.includes(ch) && ch) return 'M';
+    if ('fv'.includes(ch) && ch) return 'F';
+    if (/[\p{L}\p{N}]/u.test(ch)) return 'D';
+    return 'rest';
+  }
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const shade = (hex, amt) => {
+    const n = parseInt(hex.slice(1), 16); let r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+    const f = (c) => Math.max(0, Math.min(255, Math.round(amt < 0 ? c * (1 + amt) : c + (255 - c) * amt)));
+    return '#' + [f(r), f(g), f(b)].map((c) => c.toString(16).padStart(2, '0')).join('');
+  };
+  const el = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+
+  function drawPresenter(svg, c) {
+    const skin = c.skin, hair = c.hair, shirt = c.shirt, bg = c.bg;
+    svg.innerHTML = '';
+    const defs = el('defs', {}, svg);
+    const g1 = el('radialGradient', { id: 'av-glow', cx: '50%', cy: '35%', r: '65%' }, defs);
+    el('stop', { offset: '0', 'stop-color': shade(bg, 0.18) }, g1); el('stop', { offset: '1', 'stop-color': bg }, g1);
+    const g2 = el('linearGradient', { id: 'av-shirt', x1: '0', y1: '0', x2: '1', y2: '0' }, defs);
+    el('stop', { offset: '0', 'stop-color': shade(shirt, -0.12) }, g2); el('stop', { offset: '0.55', 'stop-color': shirt }, g2); el('stop', { offset: '1', 'stop-color': shade(shirt, -0.28) }, g2);
+    el('rect', { width: 360, height: 640, fill: 'url(#av-glow)' }, svg);
+    el('circle', { cx: 180, cy: 250, r: 150, fill: shade(bg, 0.08), opacity: 0.6 }, svg);
+    const body = el('g', { class: 'av-body' }, svg);
+    // shoulders
+    el('path', { d: 'M28 640 C34 520 92 470 180 462 C268 470 326 520 332 640 Z', fill: 'url(#av-shirt)' }, body);
+    el('path', { d: 'M150 462 L180 512 L210 462 Z', fill: shade(skin, -0.08) }, body);
+    // neck with shadow plane
+    el('path', { d: 'M148 360 L148 470 C160 486 200 486 212 470 L212 360 Z', fill: skin }, body);
+    el('path', { d: 'M148 380 C170 410 196 412 212 396 L212 360 L148 360 Z', fill: shade(skin, -0.2), opacity: 0.8 }, body);
+    const head = el('g', { class: 'av-head' }, svg);
+    // hair back (short for a male presenter, to the shoulders otherwise)
+    if (c.gender === 'male') el('path', { d: 'M86 250 C76 150 128 92 184 92 C246 92 290 146 276 250 C270 232 264 222 258 218 L104 218 C96 224 90 234 86 250 Z', fill: shade(hair, -0.15) }, head);
+    else el('path', { d: 'M78 262 C70 140 132 96 184 96 C252 96 298 146 284 270 C280 300 272 318 268 330 L92 330 C86 314 80 292 78 262 Z', fill: shade(hair, -0.15) }, head);
+    // ears
+    el('ellipse', { cx: 92, cy: 270, rx: 14, ry: 24, fill: shade(skin, -0.1) }, head);
+    el('ellipse', { cx: 268, cy: 270, rx: 14, ry: 24, fill: shade(skin, -0.1) }, head);
+    // face
+    el('path', { d: 'M96 236 C96 166 132 128 180 128 C228 128 264 166 264 236 C264 318 226 376 180 376 C134 376 96 318 96 236 Z', fill: skin }, head);
+    el('path', { d: 'M226 150 C252 172 264 206 264 236 C264 318 226 376 180 376 C214 352 238 300 238 236 C238 196 232 168 226 150 Z', fill: shade(skin, -0.12), opacity: 0.7 }, head);
+    // cheeks
+    el('ellipse', { cx: 132, cy: 292, rx: 18, ry: 10, fill: '#e0605a', opacity: 0.18 }, head);
+    el('ellipse', { cx: 228, cy: 292, rx: 18, ry: 10, fill: '#e0605a', opacity: 0.18 }, head);
+    // hair front (a fuller swept-up style for a male presenter)
+    if (c.gender === 'male') el('path', { d: 'M94 212 C84 150 120 96 176 90 C214 86 252 98 268 130 C280 154 276 186 268 212 C258 182 240 164 214 160 C196 150 168 150 150 160 C124 168 104 184 94 212 Z', fill: hair }, head);
+    else el('path', { d: 'M92 214 C92 150 132 110 186 110 C240 110 276 150 270 214 C250 176 214 160 186 172 C160 150 120 168 92 214 Z', fill: hair }, head);
+    if (c.gender === 'male') el('path', { d: 'M150 112 C180 96 226 98 250 120 C226 110 190 108 160 122 Z', fill: shade(hair, 0.35), opacity: 0.5 }, head);
+    else el('path', { d: 'M186 172 C214 160 250 176 270 214 C262 186 240 160 210 150 Z', fill: shade(hair, 0.18), opacity: 0.6 }, head);
+    // brows
+    const brows = el('g', { class: 'av-brows' }, head);
+    el('path', { d: 'M126 214 Q146 202 164 212', stroke: shade(hair, -0.1), 'stroke-width': 7, 'stroke-linecap': 'round', fill: 'none' }, brows);
+    el('path', { d: 'M196 212 Q214 202 234 214', stroke: shade(hair, -0.1), 'stroke-width': 7, 'stroke-linecap': 'round', fill: 'none' }, brows);
+    // eyes
+    const eyes = el('g', { class: 'av-eyes' }, head);
+    for (const x of [146, 214]) {
+      el('ellipse', { cx: x, cy: 244, rx: 13, ry: 10, fill: '#fff' }, eyes);
+      el('circle', { cx: x + 1, cy: 245, r: 7, fill: '#2a1c14' }, eyes);
+      el('circle', { cx: x + 3, cy: 242, r: 2.4, fill: '#fff' }, eyes);
+    }
+    const lids = el('g', { class: 'av-lids' }, head);
+    for (const x of [146, 214]) el('ellipse', { cx: x, cy: 244, rx: 14, ry: 11, fill: skin }, lids);
+    // nose
+    el('path', { d: 'M180 252 C176 276 170 288 176 294 C180 297 186 296 190 293', stroke: shade(skin, -0.3), 'stroke-width': 3.5, fill: 'none', 'stroke-linecap': 'round' }, head);
+    // beard (optional): jaw and chin, with an opening where the mouth moves, and a moustache above it
+    if (c.beard) {
+      const bc = c.beard === true ? shade(hair, -0.05) : c.beard;
+      el('path', { d: 'M98 258 C100 330 134 398 180 400 C226 398 260 330 262 258 C254 296 242 312 228 318 C214 306 198 304 180 306 C162 304 146 306 132 318 C118 312 106 296 98 258 Z ' +
+        'M150 326 C156 346 204 346 210 326 C204 340 156 340 150 326 Z', fill: bc, 'fill-rule': 'evenodd' }, head);
+      el('path', { d: 'M150 318 C160 306 172 306 180 311 C188 306 200 306 210 318 C200 314 190 315 180 318 C170 315 160 314 150 318 Z', fill: bc }, head);
+    }
+    // mouth
+    const mouth = el('g', { class: 'av-mouth', transform: 'translate(180 324)' }, head);
+    const inner = el('path', { fill: '#5a1a1f' }, mouth);
+    const teeth = el('path', { fill: '#fff' }, mouth);
+    const tongue = el('ellipse', { cx: 0, cy: 8, rx: 10, ry: 5, fill: '#d0646a' }, mouth);
+    const lip = el('path', { fill: 'none', stroke: shade(skin, -0.42), 'stroke-width': 4.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, mouth);
+    return { head, lids, mouth: { inner, teeth, tongue, lip } };
+  }
+
+  function renderMouth(m, s) {
+    const w = s.w, h = Math.max(0, s.h), r = s.round;
+    const top = -h * 0.35, bot = h * 0.65;
+    const cw = w * (1 - r * 0.25);
+    if (h < 1.2) {
+      m.inner.setAttribute('d', ''); m.teeth.setAttribute('d', ''); m.tongue.setAttribute('ry', 0);
+      m.lip.setAttribute('d', `M${-w} 0 Q0 ${2 + (1 - r) * 3} ${w} 0`);
+      return;
+    }
+    const d = `M${-cw} 0 C${-cw * 0.7} ${top - 2} ${cw * 0.7} ${top - 2} ${cw} 0 C${cw * 0.75} ${bot + 4} ${-cw * 0.75} ${bot + 4} ${-cw} 0 Z`;
+    m.inner.setAttribute('d', d);
+    m.lip.setAttribute('d', d);
+    const th = Math.min(h * 0.32, 7) * s.teeth;
+    m.teeth.setAttribute('d', th > 0.5 ? `M${-cw * 0.72} ${top + 0.5} L${cw * 0.72} ${top + 0.5} L${cw * 0.6} ${top + th} L${-cw * 0.6} ${top + th} Z` : '');
+    m.tongue.setAttribute('cy', bot * 0.55); m.tongue.setAttribute('rx', cw * 0.5); m.tongue.setAttribute('ry', Math.max(0, h * 0.18));
+  }
+
+  /* ---------- voice orb: a glowing orb that breathes and pulses with the voice ---------- */
+  function orbRenderer(root, accent) {
+    const cv = document.createElement('canvas'); cv.className = 'av-orb'; root.appendChild(cv);
+    const ctx = cv.getContext('2d'); let W = 0, H = 0, dpr = 1;
+    const hex = (h) => { const n = parseInt((h || '#e4002b').slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+    const [ar, ag, ab] = hex(accent);
+    const rgba = (r, g, b, a) => `rgba(${r | 0},${g | 0},${b | 0},${a})`;
+    function resize() { dpr = Math.min(2, window.devicePixelRatio || 1); const r = root.getBoundingClientRect(); W = cv.width = Math.max(1, Math.round(r.width * dpr)); H = cv.height = Math.max(1, Math.round(r.height * dpr)); }
+    resize();
+    const ro = window.ResizeObserver ? new ResizeObserver(resize) : null; if (ro) ro.observe(root); else addEventListener('resize', resize);
+    let level = 0;
+    // o: voice level 0..1, t: seconds, talk: 0..1
+    function draw(o, t, talk, still) {
+      level += ((still ? 0 : o) - level) * 0.35;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'source-over';
+      const bg = ctx.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.42, Math.max(W, H) * 0.8);
+      bg.addColorStop(0, '#1b1d26'); bg.addColorStop(1, '#07080b'); ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+      const cx = W / 2, cy = H * 0.42, base = Math.min(W, H * 0.7) * 0.24;
+      const R = base * (1 + (still ? 0 : Math.sin(t * 1.3) * 0.025) + level * 0.22 + talk * 0.04);
+      // glow
+      ctx.globalCompositeOperation = 'lighter';
+      const glow = ctx.createRadialGradient(cx, cy, R * 0.2, cx, cy, R * 2.4);
+      glow.addColorStop(0, rgba(ar, ag, ab, 0.35 + level * 0.25)); glow.addColorStop(1, rgba(ar, ag, ab, 0));
+      ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(cx, cy, R * 2.4, 0, Math.PI * 2); ctx.fill();
+      // swirling lobes inside the orb
+      ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.clip();
+      ctx.globalCompositeOperation = 'source-over';
+      const core = ctx.createRadialGradient(cx - R * 0.3, cy - R * 0.35, R * 0.1, cx, cy, R);
+      core.addColorStop(0, rgba(255, 255, 255, 0.95)); core.addColorStop(0.35, rgba(ar + (255 - ar) * 0.35, ag + (255 - ag) * 0.25, ab + (255 - ab) * 0.3, 1)); core.addColorStop(1, rgba(ar * 0.45, ag * 0.3, ab * 0.6 + 60, 1));
+      ctx.fillStyle = core; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+      ctx.globalCompositeOperation = 'lighter';
+      const lobes = [[0.55, 0.9, [255, 140, 90]], [-0.7, 1.3, [120, 90, 255]], [1.1, 0.7, [255, 255, 255]]];
+      for (const [sp, ph, [r, g, b]] of lobes) {
+        const a = t * sp * (1 + level) + ph * 4, d = R * (0.35 + 0.12 * Math.sin(t * 0.9 + ph));
+        const x = cx + Math.cos(a) * d, y = cy + Math.sin(a * 1.2) * d, rr = R * (0.55 + level * 0.25);
+        const g2 = ctx.createRadialGradient(x, y, 0, x, y, rr); g2.addColorStop(0, rgba(r, g, b, 0.45)); g2.addColorStop(1, rgba(r, g, b, 0));
+        ctx.fillStyle = g2; ctx.fillRect(x - rr, y - rr, rr * 2, rr * 2);
+      }
+      ctx.restore();
+      // rim and ripple rings while speaking
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = rgba(255, 255, 255, 0.18); ctx.lineWidth = Math.max(1, R * 0.015); ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
+      if (talk > 0.05 && !still) for (let k = 0; k < 3; k++) {
+        const ph = ((t * 0.6 + k / 3) % 1), rr = R * (1.05 + ph * 0.7);
+        ctx.strokeStyle = rgba(ar, ag, ab, (1 - ph) * 0.35 * talk); ctx.lineWidth = Math.max(1, R * 0.02); ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+    return { draw, destroy() { if (ro) ro.disconnect(); else removeEventListener('resize', resize); } };
+  }
+
+  /* ---------- real person, real lips ----------
+     A calm video of the person with their mouth closed plays, and for every moment of the voice the matching real mouth
+     (cut from the person's own talking video, colour-matched and feathered) is laid exactly over their mouth, following
+     the head in that frame. One video draw and one small image per frame: smooth on any laptop or phone. */
+  function videoLipRenderer(root, src, L) {
+    const cv = document.createElement('canvas'); cv.className = 'av-photo'; root.appendChild(cv);
+    const ctx = cv.getContext('2d');
+    const v = document.createElement('video'); v.muted = true; v.loop = true; v.playsInline = true; v.autoplay = true; v.preload = 'auto'; v.setAttribute('playsinline', '');
+    const sheet = new Image(); sheet.decoding = 'async'; sheet.src = L.sheet;
+    const byLevel = {}; L.tiles.forEach(([lv, x, y]) => { (byLevel[lv] = byLevel[lv] || []).push([x, y]); });
+    const levels = Object.keys(byLevel).map(Number).filter((n) => n > 0).sort((a, b) => a - b);
+    let W = 0, H = 0, fit = { s: 1, x: 0, y: 0 }, ready = false, mediaT = 0, cur = null, held = 0, seed = 7;
+    const VW = 720, VH = 1280;
+    function resize() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1), r = root.getBoundingClientRect();
+      W = cv.width = Math.max(1, Math.round(r.width * dpr)); H = cv.height = Math.max(1, Math.round(r.height * dpr));
+      const vw = v.videoWidth || VW, vh = v.videoHeight || VH, s = Math.max(W / vw, H / vh);
+      const faceY = (L.y + L.h * 0.3) * vh / VH; // keep the face a little above the middle
+      fit = { s, x: (W - vw * s) / 2, y: Math.min(0, Math.max(H - vh * s, H * 0.42 - faceY * s)) };
+    }
+    // The exact frame on screen, so the mouth follows the head without drifting.
+    const onFrame = (now, meta) => { mediaT = meta.mediaTime; v.requestVideoFrameCallback(onFrame); };
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
+    v.addEventListener('loadeddata', () => { ready = true; resize(); }, { once: true });
+    v.src = src; v.play().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) v.play().catch(() => {}); });
+    const ro = window.ResizeObserver ? new ResizeObserver(resize) : null; if (ro) ro.observe(root); else addEventListener('resize', resize);
+    // level: how open the mouth is right now, 0..1 (from the live voice)
+    function draw(level) {
+      if (!ready || !W) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(v, fit.x, fit.y, v.videoWidth * fit.s, v.videoHeight * fit.s);
+      // pick the mouth: closed below a whisper, else one of the real mouths for this loudness (a new one at most every 2 frames)
+      const want = level < 0.07 || !levels.length ? 0 : levels[Math.min(levels.length - 1, Math.floor(level * levels.length))];
+      held++;
+      // closedWhenSilent: a real closed mouth covers the listening loop too, so its own small mouth movements never show.
+      const rest = L.closedWhenSilent && byLevel[0];
+      if ((want !== (cur ? cur[0] : 0) || (!cur && rest)) && held >= 2) {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        cur = want ? [want, byLevel[want][seed % byLevel[want].length]] : rest ? [0, rest[0]] : null; held = 0;
+      }
+      if (cur && sheet.complete && sheet.naturalWidth) {
+        const t = v.requestVideoFrameCallback ? mediaT : v.currentTime;
+        const n = L.base.length, fi = ((Math.round(t * L.fps) % n) + n) % n, [bx, by] = L.base[fi];
+        const k = fit.s * (v.videoWidth / VW);
+        ctx.drawImage(sheet, cur[1][0], cur[1][1], L.w, L.h, fit.x + (L.x + bx) * k, fit.y + (L.y + by) * k, L.w * k, L.h * k);
+      }
+    }
+    return { draw, destroy() { if (ro) ro.disconnect(); v.pause(); v.removeAttribute('src'); v.load(); } };
+  }
+
+  /* ---------- talking photo ---------- */
+  // src: a portrait photo, or (asVideo) a looping video of the real person with their mouth closed. Either way the
+  // mouth is opened by the voice, so the lips follow every word.
+  function photoRenderer(root, src, face, asVideo) {
+    const cv = document.createElement('canvas'); cv.className = 'av-photo'; root.appendChild(cv);
+    const ctx = cv.getContext('2d'), off = document.createElement('canvas'), octx = off.getContext('2d');
+    let img;
+    if (asVideo) { img = document.createElement('video'); img.muted = true; img.loop = true; img.playsInline = true; img.autoplay = true; img.preload = 'auto'; img.setAttribute('playsinline', ''); }
+    else { img = new Image(); img.decoding = 'async'; }
+    const IW = () => img.naturalWidth || img.videoWidth, IH = () => img.naturalHeight || img.videoHeight;
+    let ready = false, lids = [[185, 128, 104], [185, 128, 104]], W = 0, H = 0, fit = { s: 1, x: 0, y: 0 };
+    function sampleLids() { // eyelid skin colour: the lighter of the skin above the crease and under the eye (never lashes or brows)
+      try {
+        const t = document.createElement('canvas'); t.width = IW(); t.height = IH(); const c = t.getContext('2d', { willReadFrequently: true }); c.drawImage(img, 0, 0);
+        const avg = (px, py, sz) => { const d = c.getImageData(px - sz / 2, py - sz / 4, sz, sz / 2).data; let r = 0, g = 0, b = 0, n = 0; for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; } return n ? [r / n, g / n, b / n] : null; };
+        const lum = (k) => 0.3 * k[0] + 0.59 * k[1] + 0.11 * k[2];
+        lids = [face.l, face.r].map(([x, y, w]) => {
+          const ew = w * t.width, px = x * t.width, ey = y * t.height, sz = Math.max(4, ew * 0.24);
+          const a = avg(px, ey - ew * 0.78, sz), b = avg(px, ey + ew * 0.85, sz), k = !a ? b : !b ? a : lum(a) > lum(b) ? a : b;
+          return k ? k.map((v) => Math.round(v * 0.88)) : [185, 128, 104]; // a touch darker: a closed lid is in shadow
+        });
+      } catch {}
+    }
+    function resize() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1), r = root.getBoundingClientRect();
+      W = cv.width = Math.max(1, Math.round(r.width * dpr)); H = cv.height = Math.max(1, Math.round(r.height * dpr));
+      if (!ready) return;
+      const iw = IW(), ih = IH(), s = Math.max(W / iw, H / ih) * 1.06; // a little zoom hides edges while the head moves
+      const fx = face.mouth[0] * iw, fy = (((face.l[1] + face.r[1]) / 2 + face.mouth[1]) / 2) * ih;
+      fit = { s, x: Math.min(0, Math.max(W - iw * s, W / 2 - fx * s)), y: Math.min(0, Math.max(H - ih * s, H * 0.44 - fy * s)) };
+    }
+    if (asVideo) { img.addEventListener('loadeddata', () => { ready = true; resize(); }, { once: true }); img.src = src; img.play().catch(() => {}); document.addEventListener('visibilitychange', () => { if (!document.hidden) img.play().catch(() => {}); }); }
+    else { img.onload = () => { ready = true; sampleLids(); resize(); }; img.src = src; }
+    const ro = window.ResizeObserver ? new ResizeObserver(resize) : null; if (ro) ro.observe(root); else addEventListener('resize', resize);
+
+    // o: mouth opening 0..1, wf: width factor (~1), round: pucker 0..1, blink 0..1, t seconds, talk 0..1
+    function draw(o, wf, round, blink, t, talk, still, cue = {}) {
+      if (!ready || !W) return;
+      const nod = still ? 0 : cue.nod || 0, think = still ? 0 : cue.think || 0, gx = still ? 0 : cue.gx || 0;
+      const iw = IW(), ih = IH();
+      const mx = face.mouth[0] * iw, my = face.mouth[1] * ih, mw = face.mouth[2] * iw, chin = Math.max(my + mw * 0.4, face.chin * ih);
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H);
+      // head: slow breathing, a gentle sway, small nods while talking (pivot at the neck)
+      const px = fit.x + mx * fit.s, py = fit.y + (chin + (chin - my) * 0.9) * fit.s;
+      const ang = still ? 0 : (Math.sin(t * 0.55) * 0.5 + Math.sin(t * 0.21) * 0.35 + talk * Math.sin(t * 2.4) * 0.45 + think * 1.8 + gx * 1.1) * Math.PI / 180;
+      const br = still ? 1 : 1 + Math.sin(t * 1.25) * 0.0035, bob = still ? 0 : (talk * Math.sin(t * 4.1) * 0.9 + nod * 2.6 - think * 1.2) * fit.s;
+      ctx.translate(px, py); ctx.rotate(ang); ctx.scale(br, br); ctx.translate(-px + gx * 2.5 * fit.s, -py + bob);
+      ctx.translate(fit.x, fit.y); ctx.scale(fit.s, fit.s);
+      ctx.drawImage(img, 0, 0);
+      const drop = o * mw * 0.2;
+      if (drop > 0.35) {
+        // Only the mouth opens: at the lip line the lower lip moves down inside the mouth's width and nowhere else; lower
+        // down, the beard and chin move with it, fading out towards the cheeks and the neck. The inside of the mouth fills
+        // exactly the gap the lower lip leaves, so nothing tears or shows twice.
+        const mHalf = mw * (asVideo ? 0.46 : 0.58) * wf * (1 - round * 0.3), halfW = mw * 2.1;
+        const x0 = Math.max(0, mx - halfW), x1 = Math.min(iw, mx + halfW), y1 = Math.min(ih, chin + (chin - my) * 0.7);
+        const bump = (x, h) => { const u = Math.min(1, Math.abs(x - mx) / h); return 0.5 + 0.5 * Math.cos(Math.PI * u); };
+        const D = (x, y) => {
+          const uy = Math.min(1, Math.max(0, (y - my) / (y1 - my)));
+          const sw = Math.min(1, uy / 0.35), s2 = sw * sw * (3 - 2 * sw);
+          const wy = uy < 0.55 ? 1 : 0.5 + 0.5 * Math.cos(Math.PI * (uy - 0.55) / 0.45);
+          return drop * bump(x, mHalf + (halfW - mHalf) * s2) * wy;
+        };
+        // inside of the mouth, with upper teeth and a hint of tongue
+        ctx.save(); ctx.beginPath();
+        const N = 28, lift = asVideo ? drop * 0.22 : 0; // a real upper lip lifts a little in the middle
+        for (let k = 0; k <= N; k++) { const x = mx - mHalf + (2 * mHalf * k) / N, y = my - lift * bump(x, mHalf); if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+        for (let k = N; k >= 0; k--) { const x = mx - mHalf + (2 * mHalf * k) / N; ctx.lineTo(x, my + D(x, my) + 0.6); }
+        ctx.closePath();
+        if (asVideo) {
+          // real face: soft edges, warm dark inside, upper teeth and tongue as soft shapes (no hard white bar)
+          ctx.filter = `blur(${Math.max(0.6, mw * 0.012 * fit.s).toFixed(2)}px)`;
+          ctx.fillStyle = 'rgb(70,26,30)'; ctx.fill(); ctx.clip();
+          const th = Math.min(drop * 0.26, mw * 0.05);
+          ctx.fillStyle = 'rgba(206,192,184,.9)'; ctx.beginPath(); ctx.ellipse(mx, my - lift * 0.6 + th * 0.2, mHalf * 0.62, th + lift * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(140,62,66,.8)'; ctx.beginPath(); ctx.ellipse(mx, my + drop * 0.9, mHalf * 0.5, drop * 0.35, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.filter = 'none';
+        } else {
+          const g = ctx.createLinearGradient(0, my, 0, my + drop); g.addColorStop(0, '#2a0a0c'); g.addColorStop(1, '#43141a');
+          ctx.fillStyle = g; ctx.fill(); ctx.clip();
+          ctx.fillStyle = 'rgba(236,228,218,.9)'; ctx.fillRect(mx - mHalf, my - 1, mHalf * 2, Math.min(drop * 0.3, mw * 0.06) + 1);
+          ctx.fillStyle = 'rgba(150,60,66,.7)'; ctx.beginPath(); ctx.ellipse(mx, my + drop * 0.95, mHalf * 0.55, drop * 0.35, 0, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+        // the moving part, in vertical strips: thin ones across the mouth (where the movement changes fast), wider outside
+        const xs = []; for (let x = x0; x < x1; ) { xs.push(x); x += Math.abs(x - mx) < mHalf * 1.4 ? 2.5 : 10; } xs.push(x1);
+        const ROWS = 12, rh = (y1 - my) / ROWS;
+        if (rh > 0.5) {
+          for (let i = 0; i < xs.length - 1; i++) {
+            const xa = xs[i], cw = xs[i + 1] - xa, xc = xa + cw / 2;
+            for (let j = 0; j < ROWS; j++) {
+              const ya = my + j * rh, yb = ya + rh, da = ya + D(xc, ya), db = yb + D(xc, yb);
+              ctx.drawImage(img, xa, ya, cw, rh, xa - 0.25, da, cw + 0.5, db - da + 0.5);
+            }
+          }
+        }
+      }
+      if (blink > 0.02 && !asVideo) [face.l, face.r].forEach(([x, y, w], i) => {
+        const ex = x * iw, ey = y * ih, ew = w * iw, rx = ew * 0.62, ry = ew * 0.34;
+        ctx.save(); ctx.beginPath(); ctx.ellipse(ex, ey, rx, ry, 0, 0, Math.PI * 2); ctx.clip();
+        const lidY = ey - ry + ry * 2 * blink, [lr, lg, lb] = lids[i];
+        const lg2 = ctx.createLinearGradient(0, ey - ry, 0, lidY); lg2.addColorStop(0, `rgb(${lr},${lg},${lb})`); lg2.addColorStop(1, `rgb(${Math.round(lr * 0.86)},${Math.round(lg * 0.84)},${Math.round(lb * 0.84)})`);
+        ctx.fillStyle = lg2; ctx.fillRect(ex - rx, ey - ry - 1, rx * 2, lidY - (ey - ry) + 1);
+        ctx.strokeStyle = 'rgba(35,22,18,.75)'; ctx.lineWidth = Math.max(1, ew * 0.07); ctx.beginPath(); ctx.moveTo(ex - rx, lidY - ry * 0.25); ctx.quadraticCurveTo(ex, lidY + ry * 0.2, ex + rx, lidY - ry * 0.25); ctx.stroke();
+        ctx.restore();
+      });
+    }
+    return { draw, destroy() { if (ro) ro.disconnect(); else removeEventListener('resize', resize); } };
+  }
+
+  // Live lip-sync by Simli: a real face streamed over WebRTC. We send it our own voice (16 kHz, 16-bit mono PCM);
+  // it plays that voice back through its <audio> element with lips that match. Connects on the visitor's first
+  // tap or key press (or first answer), so an unopened page spends no Simli minutes.
+  function simliRenderer(root, tokenUrl) {
+    const video = document.createElement('video'); video.className = 'av-live'; video.autoplay = true; video.playsInline = true; video.muted = true;
+    const audioEl = document.createElement('audio'); audioEl.autoplay = true;
+    root.append(video, audioEl);
+    let lib = null, client = null, ready = false, pending = null, dead = false;
+    const down = () => { ready = false; client = null; root.classList.remove('simli-on'); };
+    function connect() {
+      if (ready) return Promise.resolve(true);
+      if (pending || dead) return pending || Promise.resolve(false);
+      pending = (async () => {
+        lib = lib || (await import('/vendor/simli.mjs')).default;
+        const r = await fetch(tokenUrl, { method: 'POST' });
+        if (!r.ok) { if (r.status === 400) dead = true; throw new Error('token ' + r.status); }
+        const { token } = await r.json();
+        const c = new lib.SimliClient(token, video, audioEl, null, lib.LogLevel ? lib.LogLevel.ERROR : undefined);
+        c.on('speaking', () => { if (client === c && api.onSpeaking) api.onSpeaking(); });
+        c.on('stop', () => { if (client === c) down(); });
+        c.on('error', () => { if (client === c) down(); });
+        client = c;
+        await c.start();
+        if (client !== c) return false;
+        ready = true; root.classList.add('simli-on'); audioEl.play().catch(() => {});
+        return true;
+      })().catch((e) => { console.warn('[avatar] live lip-sync unavailable:', e && (e.message || e)); down(); return false; }).finally(() => { pending = null; });
+      return pending;
+    }
+    const warm = () => { connect(); };
+    addEventListener('pointerdown', warm, { once: true }); addEventListener('keydown', warm, { once: true });
+    // Our voice file -> 16 kHz mono 16-bit PCM (the browser resamples while decoding). The silence the voice model
+    // leaves at both ends of every sentence is trimmed to a short breath, so sentences flow without gaps.
+    // Returns { pcm, lead }: lead is the seconds cut from the start (word timings shift by it).
+    async function pcm(url, trim = false) {
+      const buf = await (await fetch(url)).arrayBuffer();
+      const ab = await new OfflineAudioContext(1, 16000, 16000).decodeAudioData(buf);
+      let f = ab.getChannelData(0), lead = 0;
+      if (trim) {
+        const quiet = 0.012, pad = Math.round(0.06 * 16000);
+        let a = 0, b = f.length - 1;
+        while (a < b && Math.abs(f[a]) < quiet) a++;
+        while (b > a && Math.abs(f[b]) < quiet) b--;
+        a = Math.max(0, a - pad); b = Math.min(f.length - 1, b + pad * 2);
+        if (b - a > 1600) { lead = a / 16000; f = f.subarray(a, b + 1); }
+      }
+      const out = new Int16Array(f.length);
+      for (let i = 0; i < f.length; i++) { const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+      return { pcm: out, lead };
+    }
+    function push(s) {
+      const bytes = new Uint8Array(s.buffer, s.byteOffset, s.byteLength);
+      audioEl.play().catch(() => {});
+      for (let i = 0; i < bytes.length; i += 6000) client.sendAudioData(bytes.subarray(i, Math.min(bytes.length, i + 6000)));
+    }
+    const api = {
+      onSpeaking: null,
+      get ready() { return ready; },
+      connect, pcm,
+      // Adds one decoded clip to what Simli is saying (it plays queued audio back to back).
+      push(s) { if (!ready || !client) return false; push(s); return true; },
+      // Sends one clip; resolves with its length in seconds, or 0 when it couldn't be sent.
+      async say(url) {
+        if (!(await connect())) return 0;
+        const { pcm: s } = await pcm(url);
+        if (!ready || !client) return 0;
+        push(s);
+        return s.length / 16000;
+      },
+      clear() { try { if (client && ready) client.ClearBuffer(); } catch {} },
+      setMuted(m) { audioEl.muted = m; },
+      destroy() { dead = true; removeEventListener('pointerdown', warm); removeEventListener('keydown', warm); const c = client; down(); if (c) c.stop().catch(() => {}); },
+    };
+    return api;
+  }
+
+  function create(container, opts) {
+    const colors = { skin: '#c68863', hair: '#2b1d16', shirt: '#e4002b', bg: '#111111', ...(opts.colors || {}) };
+    const audio = new Audio(); audio.preload = 'auto';
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Real person (video) with face points: the closed-mouth video plays and the voice opens the mouth, so the lips match.
+    const realLips = opts.mode === 'video' && opts.idle && opts.videoLips;
+    const vidLip = !realLips && opts.mode === 'video' && opts.idle && opts.videoFace;
+    let mode = realLips ? 'lips' : vidLip ? 'photo' : opts.mode === 'video' && opts.idle && opts.talking ? 'video' : opts.mode === 'photo' && opts.photo && opts.face ? 'photo' : opts.mode === 'animated' ? 'animated' : opts.mode === '3d' && opts.vrm ? '3d' : opts.mode === 'simli' && opts.simliToken ? 'simli' : 'orb';
+    let photo = null, orb = null, three = null, lips = null, sim = null, talkAmt = 0, lastTalk = 0;
+    // Live lip-sync: when the clip was sent, a timer stands in for the audio clock (captions) and the end of speech.
+    let simT0 = 0, simTok = null, simEndT = 0, simAwait = false;
+    let parts = null, idleV = null, talkV = null, raf = 0, cur = { ...SHAPES.rest }, al = null, idx = 0, words = [], wordIdx = -1, onWord = null, onEnd = null, speaking = false, blinkAt = 0, t0 = performance.now(), synth = null, synthT0 = 0;
+    // Where we are in the speech, in seconds: the audio file's clock, or an estimate for the browser's built-in voice.
+    const clock = () => (synth ? (performance.now() - synthT0) / 1000 : simTok ? (simT0 ? Math.max(0, (performance.now() - simT0) / 1000) : 0) : audio.currentTime);
+
+    // Lip-sync from the real sound: the audio element is routed through an analyser, and the mouth opens as loud as the
+    // voice is at this moment. Only hooked once the AudioContext is running, so a blocked context can never mute the voice.
+    let actx = null, an = null, abuf = null, env = 0, peak = 0.05, heard = false;
+    // Signs of life: a small nod when a new phrase starts after a pause, a thoughtful tilt while thinking, glances while listening.
+    let thinking = false, think = 0, nod = 0, quietFor = 1, gx = 0, gxT = 0, glanceAt = performance.now() + 3000, lastNow = performance.now();
+    function hookAudio() {
+      if (an) return;
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      try { if (!actx) actx = new AC(); } catch { return; }
+      const connect = () => {
+        if (an || actx.state !== 'running') return;
+        try { const src = actx.createMediaElementSource(audio); const a = actx.createAnalyser(); a.fftSize = 1024; a.smoothingTimeConstant = 0; src.connect(a); a.connect(actx.destination); abuf = new Float32Array(a.fftSize); an = a; } catch { an = null; }
+      };
+      if (actx.state === 'running') connect(); else actx.resume().then(connect).catch(() => {});
+    }
+    function loudness() { an.getFloatTimeDomainData(abuf); let sum = 0; for (let i = 0; i < abuf.length; i++) sum += abuf[i] * abuf[i]; return Math.sqrt(sum / abuf.length); }
+
+    const root = document.createElement('div'); root.className = 'av av-' + mode; container.appendChild(root);
+    if (mode === 'lips') {
+      lips = videoLipRenderer(root, opts.idle.url, opts.videoLips);
+    } else if (mode === 'photo') {
+      photo = vidLip ? photoRenderer(root, opts.idle.url, opts.videoFace, true) : photoRenderer(root, opts.photo, opts.face);
+    } else if (mode === 'simli') {
+      // The orb shows until the live face is connected, and again if the connection drops.
+      orb = orbRenderer(root, opts.accent);
+      sim = simliRenderer(root, opts.simliToken);
+      // Captions start when Simli actually starts speaking, not when the audio was sent.
+      sim.onSpeaking = () => { if (simTok && simAwait) { simAwait = false; simT0 = performance.now(); } };
+    } else if (mode === 'orb') {
+      orb = orbRenderer(root, opts.accent || (opts.colors && opts.colors.accent));
+    } else if (mode === '3d') {
+      // 3D character: the orb shows while it loads, and stays if 3D can't run on this device.
+      orb = orbRenderer(root, opts.accent);
+      import('/vrmview.js').then((m) => m.mount(root, opts.vrm, opts.accent)).then((r) => { three = r; const c = root.querySelector('canvas'); if (c && c !== root.lastElementChild) c.remove(); }).catch((e) => { console.warn('[avatar] 3D character unavailable:', e && e.message); });
+    } else if (mode === 'video') {
+      for (const which of ['idle', 'talking']) {
+        const v = document.createElement('video'); v.className = 'av-loop ' + which; v.src = opts[which].url; v.muted = true; v.loop = true; v.playsInline = true; v.preload = 'auto';
+        if (opts[which].poster) v.poster = opts[which].poster;
+        root.appendChild(v); if (which === 'idle') idleV = v; else talkV = v;
+      }
+      idleV.play().catch(() => {});
+    } else {
+      const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 360 640'); svg.setAttribute('preserveAspectRatio', 'xMidYMid slice'); svg.setAttribute('aria-hidden', 'true');
+      root.appendChild(svg); parts = drawPresenter(svg, colors); renderMouth(parts.mouth, cur);
+    }
+
+    function buildWords(a) {
+      const out = []; let start = -1, text = '';
+      for (let i = 0; i <= a.chars.length; i++) {
+        const ch = a.chars[i];
+        if (ch === undefined || /\s/.test(ch)) { if (text) out.push({ text, t: a.starts[start] }); text = ''; start = -1; }
+        else { if (start < 0) start = i; text += ch; }
+      }
+      return out;
+    }
+
+    function frame(now) {
+      raf = requestAnimationFrame(frame);
+      if (mode === 'simli') { if (!sim.ready) orb.draw(speaking ? 0.35 + 0.25 * Math.sin(now / 90) : 0, (now - t0) / 1000, speaking ? 1 : 0, reduce); }
+      else if (mode === 'animated' || mode === 'photo' || mode === 'orb' || mode === '3d' || mode === 'video' || mode === 'lips') {
+        // idle life: breathing sway and blinking
+        const t = (now - t0) / 1000;
+        if (now > blinkAt) { blinkAt = now + 2400 + Math.random() * 3400; }
+        const bp = blinkAt - now; // a blink takes ~160 ms: close, then open
+        const bl = bp < 160 ? 1 - Math.abs(bp - 80) / 80 : 0;
+        if (mode === 'animated') {
+          if (!reduce) parts.head.setAttribute('transform', `rotate(${Math.sin(t * 0.7) * 1.4 + (speaking ? Math.sin(t * 3.1) * 0.8 : 0)} 180 380) translate(0 ${Math.sin(t * 1.3) * 1.5})`);
+          parts.lids.style.opacity = bl > 0.5 ? 1 : 0; parts.lids.setAttribute('transform', '');
+        }
+        let target = SHAPES.rest, shape = 'rest';
+        if (speaking && al) {
+          const ct = clock();
+          while (idx < al.ends.length - 1 && al.ends[idx] < ct) idx++;
+          if (al.starts[idx] <= ct + 0.02) { shape = shapeFor(al.chars[idx], al.chars[idx + 1]); target = SHAPES[shape]; }
+        }
+        let k = 0.45;
+        // Recorded voice: how far the mouth opens comes from the sound playing right now; the letters only pick its shape.
+        if (speaking && !synth && an) {
+          const r = loudness(); if (r > 0.004) heard = true;
+          peak = Math.max(peak * 0.997, r, 0.02);
+          const lv = Math.max(0, Math.min(1, (r / peak - 0.12) / 0.7));
+          env = lv > env ? lerp(env, lv, 0.65) : lerp(env, lv, 0.35);
+          if (heard) {
+            const base = shape === 'rest' || shape === 'M' ? SHAPES.D : target;
+            const scale = shape === 'M' ? 0.2 : shape === 'F' ? 0.45 : shape === 'E' ? 0.75 : 1;
+            target = env < 0.05 ? SHAPES.rest : { ...base, h: SHAPES.rest.h + (SHAPES.A.h - SHAPES.rest.h) * env * scale };
+            k = 0.6;
+          }
+        }
+        cur = { w: lerp(cur.w, target.w, k), h: lerp(cur.h, target.h, k), teeth: lerp(cur.teeth, target.teeth, k), round: lerp(cur.round, target.round, k) };
+        talkAmt = lerp(talkAmt, speaking ? 1 : 0, 0.05);
+        const dt = Math.min(0.1, (now - lastNow) / 1000); lastNow = now;
+        const loud = speaking ? (an && heard && !synth ? env : cur.h / 22) : 0;
+        if (loud < 0.08) quietFor += dt; else { if (quietFor > 0.22 && loud > 0.3) nod = 1; quietFor = 0; }
+        nod *= Math.pow(0.04, dt); // fades in ~1 s
+        think = lerp(think, thinking ? 1 : 0, 0.06);
+        if (!speaking && !thinking && now > glanceAt) { gxT = gxT ? 0 : (Math.random() < 0.5 ? -1 : 1) * (0.4 + Math.random() * 0.5); glanceAt = now + (gxT ? 900 + Math.random() * 900 : 2500 + Math.random() * 4000); }
+        if (speaking || thinking) gxT = 0;
+        gx = lerp(gx, gxT, 0.04);
+        var cue = { nod, think, gx };
+        // Real-person video: the same signs of life move the whole frame a touch (nod, thoughtful tilt, glance).
+        if (mode === 'lips') lips.draw(speaking ? (an && heard && !synth ? env * (shape === 'M' ? 0.15 : 1) : Math.max(0, Math.min(1, cur.h / 22))) : 0); // m, b, p: lips meet
+        else if (mode === 'video') { const tr = reduce ? '' : `translate(${(gx * 7).toFixed(2)}px,${(nod * 6 - think * 3).toFixed(2)}px) rotate(${(think * 1.4 + gx * 0.7).toFixed(3)}deg) scale(1.05)`; idleV.style.transform = tr; talkV.style.transform = tr; }
+        else if (mode === 'animated') renderMouth(parts.mouth, cur);
+        else if (mode === 'orb') orb.draw(Math.max(0, Math.min(1, cur.h / 22 + (speaking ? 0 : think * (0.1 + 0.08 * Math.sin(t * 4))))), t, Math.max(talkAmt, think * 0.5), reduce);
+        else if (mode === '3d') { if (three) three.draw({ open: Math.max(0, Math.min(1, cur.h / 22)), wide: Math.max(0, Math.min(1, (cur.w - 22) / 6)), round: cur.round, blink: bl, t, talk: talkAmt, still: reduce, ...cue }); else orb.draw(Math.max(0, Math.min(1, cur.h / 22)), t, talkAmt, reduce); }
+        else photo.draw(Math.max(0, Math.min(1.1, cur.h / 22)), cur.w / 22, cur.round, bl, t, talkAmt, reduce, cue);
+      }
+      if (speaking && words.length && onWord) {
+        const ct = clock();
+        while (wordIdx < words.length - 1 && words[wordIdx + 1].t <= ct) { wordIdx++; onWord(wordIdx, words); }
+      }
+    }
+    raf = requestAnimationFrame(frame);
+
+    let quietT = 0;
+    function setTalking(on) {
+      speaking = on;
+      if (mode !== 'video') { root.classList.toggle('talking', on); return; }
+      // Real footage: the talking loop just carries on from where it was (it plays forwards then backwards, so it never
+      // jumps), and a short breath between sentences keeps it on screen instead of flicking back to the listening loop.
+      clearTimeout(quietT);
+      if (on) { root.classList.add('talking'); if (talkV.paused) talkV.play().catch(() => {}); }
+      else quietT = setTimeout(() => {
+        if (speaking) return;
+        root.classList.remove('talking'); idleV.play().catch(() => {});
+        setTimeout(() => { if (!speaking) talkV.pause(); }, 450);
+      }, 1200);
+    }
+
+    audio.addEventListener('ended', () => { setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); });
+
+    return {
+      el: root, mode,
+      async speak(url, alignment, cb = {}) {
+        this.stop();
+        al = alignment && alignment.chars ? alignment : null; idx = 0;
+        words = al ? buildWords(al) : []; wordIdx = -1; onWord = cb.onWord || null; onEnd = cb.onEnd || null;
+        if (sim) {
+          // Live lip-sync: Simli speaks the clip with matching lips. If it can't, the voice plays here as usual.
+          const tok = {}; simTok = tok; setTalking(true);
+          let secs = 0; try { secs = await sim.say(url); } catch (e) { console.warn('[avatar] live lip-sync send failed:', e && e.message); }
+          if (simTok !== tok) return;
+          if (secs > 0) {
+            const LAG = 0.35; // Simli starts speaking a moment after the audio arrives
+            simT0 = performance.now() + LAG * 1000;
+            simEndT = setTimeout(() => { if (simTok !== tok) return; simTok = null; simT0 = 0; setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); }, (secs + LAG) * 1000 + 150);
+            return;
+          }
+          simTok = null;
+        }
+        audio.src = url; audio.currentTime = 0;
+        hookAudio(); env = 0; heard = false;
+        setTalking(true);
+        try { await audio.play(); } catch (e) { setTalking(false); if (e && e.name === 'NotAllowedError' && cb.onBlocked) { onEnd = null; cb.onBlocked(); return; } if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); }
+      },
+      // Live lip-sync, whole answer: items are promises of { url, alignment } (one per sentence group, in order).
+      // Each clip is sent to Simli as soon as it is ready, without clearing what is still playing, so the voice
+      // flows without gaps. Resolves false when the live face isn't available (the caller then plays it normally).
+      async speakSeq(items, cb = {}) {
+        this.stop();
+        if (!sim) return false;
+        const tok = {}; simTok = tok;
+        words = []; wordIdx = -1; al = null; onWord = cb.onWord || null; onEnd = cb.onEnd || null;
+        setTalking(true);
+        const live = await sim.connect();
+        if (simTok !== tok) return true; // interrupted by something newer
+        if (!live) { simTok = null; setTalking(false); onEnd = null; return false; }
+        const LAG = 0.35, finish = () => { if (simTok !== tok) return; simTok = null; simT0 = 0; simAwait = false; setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); };
+        let tEnd = 0, sent = 0;
+        simT0 = 0; simAwait = true;
+        // A short head start: begin once the second part is ready too (at most 2.5 s), so the voice doesn't stall
+        // after the first sentence while the next one is still being made. Cached answers are ready at once.
+        if (items.length > 1) { await Promise.race([Promise.all(items.slice(0, 2)), new Promise((r) => setTimeout(r, 2500))]); if (simTok !== tok) return true; }
+        for (const p of items) {
+          let it = null; try { it = await p; } catch {}
+          if (simTok !== tok) return true;
+          if (!it || !it.url) break;
+          let d; try { d = await sim.pcm(it.url, true); } catch { break; }
+          if (simTok !== tok) return true;
+          const now = simT0 ? (performance.now() - simT0) / 1000 : 0;
+          const start = sent ? Math.max(tEnd, now) : 0; // if Simli ran out of audio, this clip starts as it arrives
+          if (!sim.push(d.pcm)) break;
+          if (!simT0) simT0 = performance.now() + LAG * 1000; // until Simli reports it is speaking
+          if (it.alignment && it.alignment.chars) for (const w of buildWords(it.alignment)) words.push({ text: w.text, t: Math.max(0, w.t - d.lead) + start });
+          tEnd = start + d.pcm.length / 16000; sent++;
+        }
+        if (!sent) { simTok = null; simT0 = 0; setTalking(false); onEnd = null; return false; }
+        // Ends when the queued audio has played (re-checked, since Simli may start a little later than estimated).
+        const wait = () => { if (simTok !== tok) return; const left = simT0 + tEnd * 1000 + 250 - performance.now(); if (left > 30) simEndT = setTimeout(wait, left); else finish(); };
+        wait();
+        return true;
+      },
+      // Free voice: the browser's built-in speech. Spoken sentence by sentence (Chrome's online voices stop
+      // after ~15 s of one utterance). The mouth follows estimated timing, re-synced on every word boundary.
+      speakText(text, cb = {}) {
+        this.stop();
+        if (!window.speechSynthesis || !text) { const f = cb.onEnd; if (f) f(); return false; }
+        const lang = cb.lang || document.documentElement.lang || navigator.language || 'en-US';
+        const voices = speechSynthesis.getVoices().filter((x) => x.lang && x.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()));
+        const best = cb.voice || voices.find((x) => /natural|neural/i.test(x.name)) || voices.find((x) => /online|google/i.test(x.name)) || voices.find((x) => x.default) || voices[0];
+        const chars = [...text], starts = [], ends = []; let t = 0;
+        for (const ch of chars) { const d = /\s/.test(ch) ? 0.05 : /[.,!?;:]/.test(ch) ? 0.18 : 0.062; starts.push(t); t += d; ends.push(t); }
+        al = { chars, starts, ends }; idx = 0; words = buildWords(al); wordIdx = -1; onWord = cb.onWord || null; onEnd = cb.onEnd || null;
+        const token = {}; synth = token;
+        const done = () => { if (synth !== token) return; synth = null; setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); };
+        const parts = text.match(/[^.!?।]+(?:[.!?।]+|$)\s*/g) || [text];
+        let off = 0;
+        parts.forEach((p, i) => {
+          const u = new SpeechSynthesisUtterance(p), o = [...text.slice(0, off)].length; off += p.length;
+          u.lang = lang; if (best) u.voice = best; u.rate = /^hi/i.test(lang) ? 0.98 : 1.02;
+          u.onstart = () => { if (synth === token && o < starts.length) { synthT0 = performance.now() - starts[o] * 1000; if (idx > o) idx = o; } };
+          u.onboundary = (e) => { const k = o + e.charIndex; if (synth === token && k < starts.length) { synthT0 = performance.now() - starts[k] * 1000; if (idx > k) idx = k; } };
+          u.onerror = (e) => { if (synth !== token) return; if (e.error === 'not-allowed' && cb.onBlocked) { synth = null; speechSynthesis.cancel(); setTalking(false); cb.onBlocked(); return; } if (e.error !== 'interrupted' && e.error !== 'canceled') done(); };
+          if (i === parts.length - 1) u.onend = done;
+          speechSynthesis.speak(u);
+        });
+        synthT0 = performance.now(); setTalking(true);
+        return true;
+      },
+      // How far the current speech is: { t, d } in seconds.
+      progress() {
+        if (!speaking) return null;
+        if ((synth || simTok) && al) return { t: clock(), d: al.ends[al.ends.length - 1] || 1 };
+        return { t: audio.currentTime || 0, d: audio.duration || (al ? al.ends[al.ends.length - 1] : 1) || 1 };
+      },
+      setThinking(on) { thinking = !!on; },
+      stop() { audio.pause(); env = 0; if (synth) { synth = null; speechSynthesis.cancel(); } if (simTok || simT0) { simTok = null; simT0 = 0; simAwait = false; clearTimeout(simEndT); if (sim) sim.clear(); } if (speaking) setTalking(false); onEnd = null; },
+      setMuted(m) { audio.muted = m; if (sim) sim.setMuted(m); if (m && synth) this.stop(); },
+      get speaking() { return speaking; },
+      destroy() { this.stop(); cancelAnimationFrame(raf); if (actx) actx.close().catch(() => {}); if (photo) photo.destroy(); if (lips) lips.destroy(); if (orb) orb.destroy(); if (three) three.destroy(); if (sim) sim.destroy(); root.remove(); },
+    };
+  }
+  // Voices load asynchronously in Chrome: ask early so the best one is ready for the first answer.
+  try { if (window.speechSynthesis) { speechSynthesis.getVoices(); speechSynthesis.addEventListener && speechSynthesis.addEventListener('voiceschanged', () => speechSynthesis.getVoices()); } } catch {}
+  window.Avatar = { create, shapeFor };
+})();

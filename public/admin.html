@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Assistant Studio</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/admin.css">
+<script type="importmap">{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/","@pixiv/three-vrm":"/vendor/three-vrm/three-vrm.module.min.js"}}</script>
+</head>
+<body>
+<div class="shell" id="shell">
+  <aside class="side" id="side">
+    <a class="brand" href="#"><span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l10.5-6.5z"/></svg></span><span>Video Assistant<small>Studio</small></span></a>
+    <label class="pickwrap" id="pickWrap" hidden><span>Workspace</span><select id="botPick" aria-label="Choose a bot"></select></label>
+    <nav class="tabs" id="tabs" hidden></nav>
+    <div class="sidefoot">
+      <span class="live" id="liveNow" hidden></span>
+      <button class="btn ghost sm" id="logout" hidden>Log out</button>
+    </div>
+  </aside>
+  <button class="menu" id="menuBtn" aria-label="Menu" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  <main id="main"><p class="pad">Loading…</p></main>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/avatar.js"></script>
+<script src="/facepoints.js"></script>
+<script src="/admin.js"></script>
+</body>
+</html>
