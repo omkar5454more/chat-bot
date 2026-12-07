@@ -8,3 +8,5 @@ data/
 *.db-shm
 *.db-wal
 .turso-copy/
+.shared-test/
+.turso-check/

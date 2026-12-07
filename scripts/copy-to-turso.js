@@ -24,13 +24,18 @@ tables.sort((a, b) => ['admins', 'bots'].indexOf(b) - ['admins', 'bots'].indexOf
 
 db.exec('PRAGMA foreign_keys = OFF;');
 for (const t of tables) {
-  const remoteCols = new Set(db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name));
+  const remoteCols = new Set(db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name.toLowerCase())); // Turso may upper-case some names
   if (!remoteCols.size) { console.log(`- ${t}: not in the app schema, skipped`); continue; }
   const rows = local.prepare(`SELECT * FROM ${t}`).all();
   if (!rows.length) { console.log(`- ${t}: empty`); continue; }
-  const cols = Object.keys(rows[0]).filter((c) => remoteCols.has(c));
-  const st = db.prepare(`INSERT OR REPLACE INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`);
-  for (const r of rows) st.run(...cols.map((c) => r[c] === undefined ? null : r[c]));
+  const cols = Object.keys(rows[0]).filter((c) => remoteCols.has(c.toLowerCase()));
+  // 40 rows per statement: each statement is one round trip to Turso.
+  for (let i = 0; i < rows.length; i += 40) {
+    const batch = rows.slice(i, i + 40);
+    const one = '(' + cols.map(() => '?').join(',') + ')';
+    db.prepare(`INSERT OR REPLACE INTO ${t} (${cols.join(',')}) VALUES ${batch.map(() => one).join(',')}`)
+      .run(...batch.flatMap((r) => cols.map((c) => (r[c] === undefined ? null : r[c]))));
+  }
   console.log(`- ${t}: ${rows.length} rows`);
 }
 db.exec('PRAGMA foreign_keys = ON;');

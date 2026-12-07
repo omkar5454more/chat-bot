@@ -27,13 +27,19 @@ function openDb() {
   // libsql adds a `_metadata` field to every row; strip it so rows look exactly like node:sqlite's.
   const clean = (r) => { if (r && typeof r === 'object' && '_metadata' in r) delete r._metadata; return r; };
   return {
-    exec: (s) => raw.exec(s),
+    // Turso can't hold a transaction open across writes sent to the cloud; run those statements one by one instead.
+    exec: (s) => { if (/^\s*(BEGIN|COMMIT|ROLLBACK)/i.test(s)) return; raw.exec(s); },
     prepare(sql) {
-      const st = raw.prepare(sql);
+      // Turso drops named parameters (@name) when a write is sent to the cloud, so rewrite them as ? placeholders.
+      const names = [];
+      const text = sql.replace(/(?<![\w'"])[@$]([A-Za-z_]\w*)/g, (_, nm) => { names.push(nm); return '?'; });
+      const st = raw.prepare(text);
+      const args = (a) => (names.length && a.length === 1 && a[0] && typeof a[0] === 'object' && !Array.isArray(a[0]) && !Buffer.isBuffer(a[0]))
+        ? names.map((nm) => (a[0][nm] === undefined ? null : a[0][nm])) : a;
       return {
-        get: (...a) => clean(st.get(...a)),
-        all: (...a) => st.all(...a).map(clean),
-        run: (...a) => { const r = st.run(...a); return { changes: r.changes, lastInsertRowid: r.lastInsertRowid }; },
+        get: (...a) => clean(st.get(...args(a))),
+        all: (...a) => st.all(...args(a)).map(clean),
+        run: (...a) => { const r = st.run(...args(a)); return { changes: r.changes, lastInsertRowid: r.lastInsertRowid }; },
       };
     },
     sync: () => raw.sync(),
@@ -45,7 +51,7 @@ cfg.shared = shared;
 db.exec(`
 CREATE TABLE IF NOT EXISTS admins (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bots (
-  id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT NOT NULL, plan TEXT NOT NULL DEFAULT 'starter',
+  id INTEGER PRIMARY KEY, "key" TEXT UNIQUE NOT NULL, name TEXT NOT NULL, "plan" TEXT NOT NULL DEFAULT 'starter',
   settings TEXT NOT NULL DEFAULT '{}', limits TEXT NOT NULL DEFAULT '{}', kb_version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS clips (
   id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
