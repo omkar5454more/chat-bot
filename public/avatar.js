@@ -338,7 +338,10 @@
     const audioEl = document.createElement('audio'); audioEl.autoplay = true;
     root.append(video, audioEl);
     let lib = null, client = null, ready = false, pending = null, dead = false;
-    const down = () => { ready = false; client = null; root.classList.remove('simli-on'); };
+    // When Simli closes an idle session, the visitor's next tap or key press reconnects it, so the face is back
+    // before their next question arrives instead of making that answer wait for the connection.
+    const down = () => { const was = ready || client; ready = false; client = null; root.classList.remove('simli-on'); if (was && !dead) rearm(); };
+    function rearm() { removeEventListener('pointerdown', warm); removeEventListener('keydown', warm); addEventListener('pointerdown', warm, { once: true }); addEventListener('keydown', warm, { once: true }); }
     function connect() {
       if (ready) return Promise.resolve(true);
       if (pending || dead) return pending || Promise.resolve(false);
@@ -393,7 +396,7 @@
       push(s) { if (!ready || !client) return false; push(s); return true; },
       // Sends one clip; resolves with its length in seconds, or 0 when it couldn't be sent.
       async say(url) {
-        if (!(await connect())) return 0;
+        if (!ready && !(await Promise.race([connect(), new Promise((r) => setTimeout(() => r(false), 4000))]))) return 0; // played in the normal voice instead
         const { pcm: s } = await pcm(url);
         if (!ready || !client) return 0;
         push(s);
@@ -586,7 +589,8 @@
         const tok = {}; simTok = tok;
         words = []; wordIdx = -1; al = null; onWord = cb.onWord || null; onEnd = cb.onEnd || null;
         setTalking(true);
-        const live = await sim.connect();
+        // At most 4 s for the face to (re)connect; past that, this answer plays in the normal voice and the face is ready for the next.
+        const live = sim.ready || await Promise.race([sim.connect(), new Promise((r) => setTimeout(() => r(false), 4000))]);
         if (simTok !== tok) return true; // interrupted by something newer
         if (!live) { simTok = null; setTalking(false); onEnd = null; return false; }
         const LAG = 0.35, finish = () => { if (simTok !== tok) return; simTok = null; simT0 = 0; simAwait = false; setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); };

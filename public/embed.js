@@ -528,7 +528,7 @@
     if (S.micMode === 'browser') return browserMic();
     if (rec && rec.state === 'recording') { rec.stop(); return; }
     let stream;
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { bubble('b', "I couldn't use your microphone. You can type instead.").classList.add('err'); return; }
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }); } catch { bubble('b', "I couldn't use your microphone. You can type instead.").classList.add('err'); return; }
     if (!S.started) start('chat');
     stopAll();
     const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
