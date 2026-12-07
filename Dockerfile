@@ -6,6 +6,11 @@ COPY package.json package-lock.json ./
 ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN npm ci --omit=dev
 COPY server ./server
+# Bake the free voice model (Kokoro, ~310 MB) into the image, so a new copy of the app can speak right away
+# instead of downloading it on every start (hosts like Vercel start fresh copies often).
+ENV MODELS_DIR=/app/models
+COPY scripts/fetch-voice.mjs ./scripts/fetch-voice.mjs
+RUN node scripts/fetch-voice.mjs
 COPY public ./public
 ENV NODE_ENV=production DATA_DIR=/data PORT=3000
 VOLUME /data

@@ -6,8 +6,41 @@ const plans = require('./plans');
 
 for (const d of [cfg.dataDir, ...Object.values(cfg.dirs)]) fs.mkdirSync(d, { recursive: true });
 
-const db = new DatabaseSync(path.join(cfg.dataDir, 'app.db'));
-db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+// Two modes:
+// - Local (default): one SQLite file in DATA_DIR, built into Node.
+// - Shared (TURSO_DATABASE_URL set): for hosts that run several copies of the app (Vercel). Every copy keeps a
+//   local replica of one Turso cloud database; writes go to Turso, and replicas pull changes every couple of seconds.
+const shared = !!process.env.TURSO_DATABASE_URL;
+function openDb() {
+  if (!shared) {
+    const d = new DatabaseSync(path.join(cfg.dataDir, 'app.db'));
+    d.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    return d;
+  }
+  const Libsql = require('libsql');
+  const raw = new Libsql(path.join(cfg.dataDir, 'replica.db'), {
+    syncUrl: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN,
+    syncPeriod: +process.env.TURSO_SYNC_SECONDS || 2, readYourWrites: true,
+  });
+  raw.sync();
+  try { raw.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  // libsql adds a `_metadata` field to every row; strip it so rows look exactly like node:sqlite's.
+  const clean = (r) => { if (r && typeof r === 'object' && '_metadata' in r) delete r._metadata; return r; };
+  return {
+    exec: (s) => raw.exec(s),
+    prepare(sql) {
+      const st = raw.prepare(sql);
+      return {
+        get: (...a) => clean(st.get(...a)),
+        all: (...a) => st.all(...a).map(clean),
+        run: (...a) => { const r = st.run(...a); return { changes: r.changes, lastInsertRowid: r.lastInsertRowid }; },
+      };
+    },
+    sync: () => raw.sync(),
+  };
+}
+const db = openDb();
+cfg.shared = shared;
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS admins (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -43,7 +76,11 @@ try { db.exec("ALTER TABLE kb ADD COLUMN source TEXT NOT NULL DEFAULT ''"); } ca
 db.exec(`CREATE TABLE IF NOT EXISTS sites (
   id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE, url TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', pages INTEGER NOT NULL DEFAULT 0, error TEXT, last_sync INTEGER, created_at INTEGER NOT NULL)`);
-db.exec("UPDATE sites SET status='queued' WHERE status='running'"); // interrupted by a restart
+// Interrupted by a restart. (Shared mode: another copy may be mid-crawl, so leave it alone.)
+if (!shared) db.exec("UPDATE sites SET status='queued' WHERE status='running'");
+// Shared mode: uploaded videos/photos live in the database too (in chunks), so every copy can serve them.
+db.exec(`CREATE TABLE IF NOT EXISTS files (
+  path TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (path, part))`);
 
 // Leads: visitors who left their details (quote, call, contact).
 db.exec(`CREATE TABLE IF NOT EXISTS leads (

@@ -12,6 +12,7 @@ const voice = require('./voice');
 const brain = require('./brain');
 const jobs = require('./jobs');
 const local = require('./localvoice');
+const files = require('./filestore');
 if (local.enabled()) local.warm().catch((e) => console.error('[voice] local voice failed to load:', e.message));
 
 if (!cfg.sessionSecret || cfg.sessionSecret.length < 16) {
@@ -36,8 +37,32 @@ const err = (res, code, msg) => res.status(code).json({ error: msg });
 const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error('[http]', req.method, req.path, e.message); if (!res.headersSent) err(res, e.status && e.status < 500 ? e.status : 500, e.expose ? e.message : 'Something went wrong.'); });
 const fail = (status, message) => Object.assign(new Error(message), { status, expose: true });
 
+// Shared mode (several copies of the app, e.g. Vercel): a voice file made on one copy may not exist on the copy the
+// browser asks next, so the audio travels inside the reply instead (32-bit float WAV -> 16-bit PCM, half the size).
+function wav16(buf) {
+  if (buf.toString('latin1', 0, 4) !== 'RIFF' || buf.readUInt16LE(20) !== 3 || buf.readUInt16LE(34) !== 32) return buf;
+  const rate = buf.readUInt32LE(24), ch = buf.readUInt16LE(22);
+  let off = 12, data = null;
+  while (off + 8 <= buf.length) { const id = buf.toString('latin1', off, off + 4), n = buf.readUInt32LE(off + 4); if (id === 'data') { data = buf.subarray(off + 8, off + 8 + n); break; } off += 8 + n + (n & 1); }
+  if (!data) return buf;
+  const samples = data.length >> 2, out = Buffer.alloc(44 + samples * 2);
+  out.write('RIFF', 0, 'latin1'); out.writeUInt32LE(36 + samples * 2, 4); out.write('WAVEfmt ', 8, 'latin1');
+  out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(ch, 22); out.writeUInt32LE(rate, 24);
+  out.writeUInt32LE(rate * ch * 2, 28); out.writeUInt16LE(ch * 2, 32); out.writeUInt16LE(16, 34);
+  out.write('data', 36, 'latin1'); out.writeUInt32LE(samples * 2, 40);
+  for (let i = 0; i < samples; i++) out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(data.readFloatLE(i * 4) * 32767))), 44 + i * 2);
+  return out;
+}
+function inlineUrl(u) {
+  if (!cfg.shared || typeof u !== 'string' || !u.startsWith('/tts/')) return u;
+  const f = path.join(cfg.dirs.tts, path.basename(u));
+  if (!fs.existsSync(f)) return u;
+  const wav = /\.wav$/i.test(f);
+  return 'data:' + (wav ? 'audio/wav' : 'audio/mpeg') + ';base64,' + (wav ? wav16(fs.readFileSync(f)) : fs.readFileSync(f)).toString('base64');
+}
+
 /* ================= static ================= */
-app.use('/media', express.static(cfg.dirs.media, { maxAge: '30d', immutable: true, fallthrough: false }));
+app.use('/media', files.fetchMissing, express.static(cfg.dirs.media, { maxAge: '30d', immutable: true, fallthrough: false }));
 app.use('/tts', express.static(cfg.dirs.tts, { maxAge: '30d', immutable: true, fallthrough: false }));
 app.use(express.static(PUB, { maxAge: '5m', index: false }));
 // 3D character mode: three.js and three-vrm (MIT), served from node_modules
@@ -168,7 +193,7 @@ app.post('/api/b/:key/greet', wrap(async (req, res) => {
   try {
     const sp = await ttsGate.run(() => voice.speak(b.settings.greeting, b.settings.avatar.voiceId), cfg.limits.queueWaitMs);
     if (!sp.cached) q.addUsage(b.id, { voice_secs: sp.seconds });
-    res.json({ text: b.settings.greeting, speech: { url: sp.url, alignment: sp.alignment, seconds: sp.seconds } });
+    res.json({ text: b.settings.greeting, speech: { url: inlineUrl(sp.url), alignment: sp.alignment, seconds: sp.seconds } });
   } catch (e) { console.error('[tts]', e.message); res.json({ text: b.settings.greeting, speech: null }); }
 }));
 
@@ -204,7 +229,7 @@ app.post('/api/b/:key/ask', wrap(async (req, res) => {
   q.addUsage(b.id, { messages: 1 });
   const id = db.prepare('INSERT INTO log (bot_id, session, q, a, clip_id, sure, done, source, ms, page, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
     .run(b.id, session, question, r.reply, c ? c.id : null, r.sure ? 1 : 0, r.sure ? 1 : 0, r.source, Date.now() - t0, pagePath(page && page.url), Date.now()).lastInsertRowid;
-  res.json({ id, reply: r.reply, clip, sure: r.sure, intent: r.intent || brain.guessIntent(question), followups: r.followups || [], speech: speech && (speech.parts || speech.browser ? speech : { url: speech.url, alignment: speech.alignment, seconds: speech.seconds }) });
+  res.json({ id, reply: r.reply, clip, sure: r.sure, intent: r.intent || brain.guessIntent(question), followups: r.followups || [], speech: speech && (speech.parts || speech.browser ? speech : { url: inlineUrl(speech.url), alignment: speech.alignment, seconds: speech.seconds }) });
 }));
 
 // Free local voice: speak one part of something the bot said (its greeting or a recent answer), as cached MP3.
@@ -217,7 +242,7 @@ app.post('/api/b/:key/say', wrap(async (req, res) => {
   if (!ok) throw fail(403, 'The voice only reads what the assistant said.');
   const sp = await local.speak(text, b.settings.avatar.localVoice);
   if (!sp.cached) q.addUsage(b.id, { voice_secs: sp.seconds });
-  res.json({ url: sp.url, alignment: sp.alignment, seconds: sp.seconds });
+  res.json({ url: inlineUrl(sp.url), alignment: sp.alignment, seconds: sp.seconds });
 }));
 
 // Explain the page the visitor is on. The widget sends the page's visible text.
@@ -240,7 +265,7 @@ app.post('/api/b/:key/explain', wrap(async (req, res) => {
   if (r.source !== 'cache' && r.source !== 'greeting') q.addUsage(b.id, { messages: 1 });
   const id = db.prepare('INSERT INTO log (bot_id, session, q, a, clip_id, sure, done, source, ms, page, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
     .run(b.id, session, '[page tour] ' + (page.title || page.url), r.reply, null, 1, 1, 'page', Date.now() - t0, pagePath(page.url), Date.now()).lastInsertRowid;
-  res.json({ id, reply: r.reply, clip: null, points: r.points || [], followups: r.followups, speech: speech && (speech.parts || speech.browser ? speech : { url: speech.url, alignment: speech.alignment, seconds: speech.seconds }) });
+  res.json({ id, reply: r.reply, clip: null, points: r.points || [], followups: r.followups, speech: speech && (speech.parts || speech.browser ? speech : { url: inlineUrl(speech.url), alignment: speech.alignment, seconds: speech.seconds }) });
 }));
 
 // A visitor leaves their details (quote, call back, question for the team).
@@ -402,6 +427,7 @@ A.delete('/bots/:id', wrap(async (req, res) => {
   const b = botOf(req);
   db.prepare('DELETE FROM bots WHERE id=?').run(b.id);
   fs.rm(path.join(cfg.dirs.media, String(b.id)), { recursive: true, force: true }, () => {});
+  files.removeDir(String(b.id));
   res.json({ ok: true });
 }));
 
@@ -456,7 +482,7 @@ A.delete('/bots/:id/clips/:cid', wrap(async (req, res) => {
   if (!c) throw fail(404, 'Clip not found');
   db.prepare('DELETE FROM clips WHERE id=?').run(c.id);
   db.prepare('UPDATE learned SET clip_id=NULL WHERE clip_id=?').run(c.id);
-  for (const f of [c.video, c.poster, c.video && c.video.replace(/\.mp4$/, '.mp3')]) if (f) fs.rm(path.join(cfg.dirs.media, f), () => {});
+  for (const f of [c.video, c.poster, c.video && c.video.replace(/\.mp4$/, '.mp3')]) if (f) { fs.rm(path.join(cfg.dirs.media, f), () => {}); files.remove(f); }
   q.bumpKb(b.id); res.json({ ok: true });
 }));
 A.post('/bots/:id/suggest', wrap(async (req, res) => {
@@ -576,7 +602,8 @@ A.post('/bots/:id/avatar-photo', imgUpload.single('photo'), wrap(async (req, res
   fs.mkdirSync(dir, { recursive: true });
   try { await media.image(req.file.path, path.join(dir, name)); } catch { throw fail(400, "That file isn't an image we can read. Use a JPG, PNG or WebP photo."); } finally { fs.rm(req.file.path, () => {}); }
   const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
-  const old = cur.avatar && cur.avatar.photo; if (old) fs.rm(path.join(cfg.dirs.media, old), () => {});
+  files.save(b.id + '/' + name);
+  const old = cur.avatar && cur.avatar.photo; if (old) { fs.rm(path.join(cfg.dirs.media, old), () => {}); files.remove(old); }
   cur.avatar = { ...(cur.avatar || {}), photo: b.id + '/' + name, face: null };
   db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
   res.json({ url: '/media/' + b.id + '/' + name });
@@ -601,7 +628,8 @@ A.post('/bots/:id/avatar-vrm', vrmUpload.single('vrm'), wrap(async (req, res) =>
   const name = 'avatar-' + crypto.randomBytes(4).toString('hex') + (meta ? '.vrm' : '.glb'), dir = path.join(cfg.dirs.media, String(b.id));
   fs.mkdirSync(dir, { recursive: true }); fs.renameSync(req.file.path, path.join(dir, name));
   const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
-  const old = cur.avatar && cur.avatar.vrm; if (old) fs.rm(path.join(cfg.dirs.media, old), () => {});
+  files.save(b.id + '/' + name);
+  const old = cur.avatar && cur.avatar.vrm; if (old) { fs.rm(path.join(cfg.dirs.media, old), () => {}); files.remove(old); }
   cur.avatar = { ...(cur.avatar || {}), vrm: b.id + '/' + name };
   db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
   res.json({ url: '/media/' + b.id + '/' + name, face, name: meta ? meta.name || meta.title || '' : '', author: meta ? [].concat(meta.authors || meta.author || []).join(', ') : '', commercial: meta ? meta.commercialUsage || meta.commercialUssageName || '' : '' });
@@ -652,7 +680,7 @@ A.post('/bots/:id/clone-voice', wrap(async (req, res) => {
 }));
 A.post('/bots/:id/preview-voice', wrap(async (req, res) => {
   const b = botOf(req);
-  if (!voice.enabled() && local.enabled()) return res.json(await local.speak(String(req.body.text || b.settings.greeting).slice(0, 300), String(req.body.localVoice || b.settings.avatar.localVoice || '')));
+  if (!voice.enabled() && local.enabled()) { const sp = await local.speak(String(req.body.text || b.settings.greeting).slice(0, 300), String(req.body.localVoice || b.settings.avatar.localVoice || '')); return res.json({ ...sp, url: inlineUrl(sp.url) }); }
   if (!voice.enabled()) throw fail(400, 'Voice is off.');
   const sp = await ttsGate.run(() => voice.speak(String(req.body.text || b.settings.greeting).slice(0, 300), String(req.body.voiceId || b.settings.avatar.voiceId || '')), cfg.limits.queueWaitMs);
   res.json(sp);

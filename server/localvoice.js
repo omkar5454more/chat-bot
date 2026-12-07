@@ -31,7 +31,7 @@ function load() {
   if (!ttsP) {
     ttsP = new Promise((ok, bad) => {
       const t0 = Date.now();
-      worker = new Worker(path.join(__dirname, 'voiceworker.mjs'), { workerData: { model: MODEL, dtype: DTYPE, voice: DEFAULT_VOICE, cacheDir: path.join(cfg.dataDir, 'models') } });
+      worker = new Worker(path.join(__dirname, 'voiceworker.mjs'), { workerData: { model: MODEL, dtype: DTYPE, voice: DEFAULT_VOICE, cacheDir: process.env.MODELS_DIR || path.join(cfg.dataDir, 'models') } });
       worker.on('message', (m) => {
         if ('ready' in m) { if (m.ready) { console.log(`[voice] local voice ready in ${((Date.now() - t0) / 1000).toFixed(1)} s`); ok(); } else bad(new Error(m.error)); return; }
         const j = jobs.get(m.id); if (!j) return; jobs.delete(m.id);

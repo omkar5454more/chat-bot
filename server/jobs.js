@@ -8,6 +8,7 @@ const { Gate } = require('./util');
 const media = require('./media');
 const voice = require('./voice');
 const brain = require('./brain');
+const files = require('./filestore');
 
 const gate = new Gate('video', cfg.limits.videoJobs);
 const set = (id, f) => db.prepare(`UPDATE clips SET ${Object.keys(f).map((k) => k + '=@' + k).join(',')} WHERE id=@id`).run({ ...f, id });
@@ -37,8 +38,9 @@ async function process_(clipId) {
       try { triggers = await brain.suggestTriggers(say, clip.title); } catch (e) { console.error('[jobs] triggers', e.message); }
     }
     // remove the files of a video this one replaces
-    for (const old of [clip.video, clip.poster]) if (old) fs.rm(path.join(cfg.dirs.media, old), () => {});
-    if (clip.video) fs.rm(path.join(cfg.dirs.media, clip.video.replace(/\.mp4$/, '.mp3')), () => {});
+    for (const old of [clip.video, clip.poster, clip.video && clip.video.replace(/\.mp4$/, '.mp3')]) if (old) { fs.rm(path.join(cfg.dirs.media, old), () => {}); files.remove(old); }
+    // shared mode: keep the new files in the database so every copy of the app can serve them
+    for (const f of [base + '.mp4', base + '.jpg', base + '.mp3']) if (fs.existsSync(path.join(dir, f))) files.save(clip.bot_id + '/' + f);
     set(clipId, { status: 'ready', video: clip.bot_id + '/' + base + '.mp4', poster: clip.bot_id + '/' + base + '.jpg', say, triggers: JSON.stringify(triggers), duration: info.duration });
     q.bumpKb(clip.bot_id);
   } catch (e) {
@@ -58,6 +60,7 @@ function enqueue(clipId) {
 function resume() {
   for (const c of db.prepare("SELECT id FROM clips WHERE status IN ('queued','processing')").all()) {
     if (fs.existsSync(incomingPath(c.id))) enqueue(c.id);
+    else if (cfg.shared) continue; // another copy of the app may be processing it right now
     else set(c.id, { status: 'failed', error: 'Server restarted before processing finished. Upload again.' });
   }
 }
