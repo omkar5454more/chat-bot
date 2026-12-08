@@ -360,6 +360,7 @@
           <label><input type="radio" name="mode" value="photo" ${curMode === 'photo' ? 'checked' : ''}><span><strong>Talking photo</strong><br><span class="hint">One portrait photo; the mouth, eyes and head are animated.</span></span></label>
           <label><input type="radio" name="mode" value="animated" ${curMode === 'animated' ? 'checked' : ''}><span><strong>Illustrated presenter</strong><br><span class="hint">A drawn cartoon presenter.</span></span></label>
         </div>
+        <label class="check"><input type="checkbox" id="fullVideo" ${s.fullVideo ? 'checked' : ''}> <span><strong>Full video</strong> on the assistant's own page: the video fills the whole section and the chat opens when the visitor wants to type.</span></label>
         <div id="simliBox" ${curMode === 'simli' ? '' : 'hidden'}>
           <label for="simliFace">Simli face ID</label>
           <input id="simliFace" value="${esc(a.simliFace || '')}" placeholder="Empty: Simli's stock face, or SIMLI_FACE_ID from .env" maxlength="64">
@@ -479,7 +480,7 @@
     if ($('#avGender')) { fillVoices(); $('#avGender').onchange = fillVoices; }
     $('#saveAv').onclick = () => busy($('#saveAv'), async () => {
       const m = mode() === 'photo' && !face ? 'orb' : mode();
-      await api(B(), { method: 'PATCH', body: { settings: { voiceOn: $('#voiceOn').checked, avatar: { mode: m, simliFace: $('#simliFace').value.trim(), tavusFace: $('#tavusFace') ? $('#tavusFace').value : '', ...colors(), ...(eleven ? { voiceId: $('#voiceId').value } : {}), ...(localV ? { localVoice: $('#localVoice').value, gender: $('#avGender').value } : {}) } } } });
+      await api(B(), { method: 'PATCH', body: { settings: { voiceOn: $('#voiceOn').checked, fullVideo: $('#fullVideo').checked, avatar: { mode: m, simliFace: $('#simliFace').value.trim(), tavusFace: $('#tavusFace') ? $('#tavusFace').value : '', ...colors(), ...(eleven ? { voiceId: $('#voiceId').value } : {}), ...(localV ? { localVoice: $('#localVoice').value, gender: $('#avGender').value } : {}) } } } });
       toast(m === 'video' && !(idle && talking) ? 'Saved. Upload both videos to switch on the real-person look.' : 'Saved'); reload();
     });
     if ($('#clone')) $('#clone').onclick = () => busy($('#clone'), async () => { const r = await api(`${B()}/clone-voice`, { body: {} }); toast(`Voice cloned from ${r.seconds} s of audio`); reload(); });

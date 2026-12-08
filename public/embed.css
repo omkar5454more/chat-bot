@@ -199,6 +199,9 @@ button{cursor:pointer}
 /* ---------- story mode (website widget): full video, choices on top, chat on demand ---------- */
 .widget .app.story{grid-template-rows:minmax(0,1fr) 0}
 .app.story .panel{display:none}
+/* full video on the assistant's own page: the video fills the whole section, the chat opens on demand */
+.app.pagestory.story{grid-template-columns:minmax(0,1fr);max-width:none;padding:12px}
+.app.pagestory.story .stage{width:100%;max-width:none;aspect-ratio:auto;height:100%;margin:0}
 .story .prog{top:10px;bottom:auto;left:12px;right:12px;height:3px;opacity:1;background:#ffffff40}
 .story .prog i{background:#fff}
 .story .bar{top:22px}

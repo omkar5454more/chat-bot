@@ -26,8 +26,10 @@
   // Story mode (inside the website widget): the video fills the window and the visitor taps choices.
   // The chat opens when they want to type; the expand button brings the full video back.
   const isStory = () => $('#app').classList.contains('story');
-  function enterStory() { if (!inWidget) return; $('#app').classList.add('story'); $('#app').classList.remove('chatting'); $('#full').hidden = true; }
-  function exitStory(focus) { $('#app').classList.remove('story'); $('#app').classList.add('chatting'); $('#full').hidden = !inWidget; if (focus) setTimeout(() => $('#q').focus(), 50); }
+  // On the assistant's own page, "full video" (a setting) uses the same layout: the video fills the page.
+  const storyOk = () => inWidget || !!(S.cfg && S.cfg.fullVideo);
+  function enterStory() { if (!storyOk()) return; $('#app').classList.add('story'); $('#app').classList.remove('chatting'); $('#full').hidden = true; }
+  function exitStory(focus) { $('#app').classList.remove('story'); $('#app').classList.add('chatting'); $('#full').hidden = !storyOk(); if (focus) setTimeout(() => $('#q').focus(), 50); }
   $('#full').onclick = enterStory;
 
   async function api(path, body) {
@@ -571,6 +573,7 @@
   /* ---------- boot ---------- */
   api('/config?page=' + encodeURIComponent(params.get('page') || '')).then(async (c) => {
     S.cfg = c;
+    if (!inWidget && c.fullVideo) $('#app').classList.add('story', 'pagestory');
     document.documentElement.style.setProperty('--acc', c.accent || '#e4002b');
     document.title = c.company + ' · Video assistant';
     $('#botName').textContent = c.company; $('#hudName').textContent = c.company; $('#botSub').textContent = c.tagline || '';
