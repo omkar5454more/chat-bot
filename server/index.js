@@ -238,7 +238,11 @@ app.post('/api/b/:key/say', wrap(async (req, res) => {
   if (voiceMode(b, left) !== 'local') throw fail(400, 'Voice is off.');
   if (!text || text.length > 400) throw fail(400, 'Nothing to say.');
   if (U.rateLimited('say:' + b.id + ':' + req.ip, 60)) throw fail(429, 'Too many requests.');
-  const ok = b.settings.greeting.includes(text) || LEAD_THANKS.includes(text) || FILLERS.includes(text) || text === HANDOFF || text === CAM_ON || !!db.prepare('SELECT 1 FROM log WHERE bot_id=? AND created_at>? AND instr(a, ?)>0 LIMIT 1').get(b.id, Date.now() - 30 * 60000, text);
+  // The answer may have been written by another copy of this app a moment ago (shared hosts run several):
+  // if it isn't here yet, fetch the latest from the shared database once before refusing.
+  const allowed = () => b.settings.greeting.includes(text) || LEAD_THANKS.includes(text) || FILLERS.includes(text) || text === HANDOFF || text === CAM_ON || !!db.prepare('SELECT 1 FROM log WHERE bot_id=? AND created_at>? AND instr(a, ?)>0 LIMIT 1').get(b.id, Date.now() - 30 * 60000, text);
+  let ok = allowed();
+  if (!ok && cfg.shared && db.sync) { try { db.sync(); } catch {} ok = allowed(); }
   if (!ok) throw fail(403, 'The voice only reads what the assistant said.');
   const sp = await local.speak(text, b.settings.avatar.localVoice);
   if (!sp.cached) q.addUsage(b.id, { voice_secs: sp.seconds });

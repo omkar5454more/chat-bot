@@ -164,7 +164,8 @@
   // Natural voice made on the server, one part at a time: the next part is prepared while this one plays.
   async function speakParts(text, parts, cb) {
     const tok = {}; S.sayTok = tok; S.partPos = { i: 0, n: parts.length };
-    const get = (t) => api('/say', { text: t }).catch(() => null);
+    // One retry after a short wait: on a shared host the voice request can briefly reach a copy that is still catching up.
+    const get = (t) => api('/say', { text: t }).catch(() => new Promise((r) => setTimeout(r, 700)).then(() => api('/say', { text: t }))).catch(() => null);
     // Live lip-sync: hand the whole answer over at once, so the face speaks it as one flowing stream.
     if (S.av.mode === 'simli' && S.av.speakSeq) {
       S.partPos = null;
