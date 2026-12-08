@@ -47,4 +47,16 @@ function fetchMissing(req, res, next) {
   next();
 }
 
-module.exports = { save, remove, removeDir, fetchMissing };
+// Small shared blobs that are not media files (e.g. finished voice clips), so every copy can reuse them.
+function putBlob(key, buf) {
+  if (!cfg.shared) return;
+  db.prepare('DELETE FROM files WHERE path=?').run(key);
+  db.prepare('INSERT INTO files (path, part, data) VALUES (?,?,?)').run(key, 0, buf);
+}
+function getBlob(key) {
+  if (!cfg.shared) return null;
+  const r = db.prepare('SELECT data FROM files WHERE path=? AND part=0').get(key);
+  return r ? Buffer.from(r.data) : null;
+}
+
+module.exports = { save, remove, removeDir, fetchMissing, putBlob, getBlob };

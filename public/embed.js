@@ -169,7 +169,11 @@
     // Live lip-sync: hand the whole answer over at once, so the face speaks it as one flowing stream.
     if (S.av.mode === 'simli' && S.av.speakSeq) {
       S.partPos = null;
-      const live = await S.av.speakSeq(parts.map(get), { chars: parts.map((p) => p.length), onWord: captionWords, onEnd: () => { if (S.sayTok !== tok) return; S.sayTok = null; cb.onEnd(); } });
+      // One part at a time, in order: the server makes voice one clip after another, so asking for all at once only
+      // makes the first part wait behind the others (and on shared hosts wakes up extra copies).
+      let prev = Promise.resolve();
+      const seq = parts.map((t) => (prev = prev.then(() => get(t))));
+      const live = await S.av.speakSeq(seq, { chars: parts.map((p) => p.length), onWord: captionWords, onEnd: () => { if (S.sayTok !== tok) return; S.sayTok = null; cb.onEnd(); } });
       if (live || S.sayTok !== tok) return;
       S.partPos = { i: 0, n: parts.length }; // the live face isn't available: play it here, part by part
     }

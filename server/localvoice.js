@@ -99,6 +99,16 @@ function speak(text, voice) {
   const p = speak_(text, voice).finally(() => inflight.delete(key));
   inflight.set(key, p); return p;
 }
+const files = () => require('./filestore'); // loaded on first use (it opens the database)
+function sharedClip(id, wav, meta) {
+  if (!cfg.shared) return null;
+  try {
+    const m = files().getBlob('_tts/' + id + '.json'); if (!m) return null;
+    const w = files().getBlob('_tts/' + id + '.wav'); if (!w) return null;
+    fs.writeFileSync(wav, w); fs.writeFileSync(meta, m);
+    return { url: '/tts/' + id + '.wav', ...JSON.parse(m.toString('utf8')), cached: true };
+  } catch (e) { console.error('[voice] shared read', e.message); return null; }
+}
 async function speak_(text, voice) {
   text = String(text || '').trim().slice(0, 400);
   voice = VOICES[voice] ? voice : DEFAULT_VOICE;
@@ -108,6 +118,9 @@ async function speak_(text, voice) {
     if (fs.existsSync(wav)) return { url: '/tts/' + id + '.wav', ...JSON.parse(fs.readFileSync(meta, 'utf8')), cached: true };
     if (fs.existsSync(mp3)) return { url: '/tts/' + id + '.mp3', ...JSON.parse(fs.readFileSync(meta, 'utf8')), cached: true }; // made before WAV was the default
   }
+  // Shared hosts: another copy may already have made this exact clip; reuse it instead of making it again.
+  const shared = sharedClip(id, wav, meta);
+  if (shared) return shared;
   await load();
   return gate.run(async () => {
     // Served as the WAV the model writes: converting to MP3 cost ~0.5 s per sentence before the visitor heard anything.
@@ -116,6 +129,8 @@ async function speak_(text, voice) {
     fs.renameSync(tmp, wav);
     const alignment = align(text, seconds);
     fs.writeFileSync(meta, JSON.stringify({ alignment, seconds }));
+    // Shared after the answer is sent, so the visitor doesn't wait for the upload.
+    if (cfg.shared) setTimeout(() => { try { files().putBlob('_tts/' + id + '.wav', fs.readFileSync(wav)); files().putBlob('_tts/' + id + '.json', Buffer.from(JSON.stringify({ alignment, seconds }))); } catch (e) { console.error('[voice] share', e.message); } }, 0);
     return { url: '/tts/' + id + '.wav', alignment, seconds, cached: false };
   }, cfg.limits.queueWaitMs);
 }
