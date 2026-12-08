@@ -413,7 +413,7 @@
     const colors = () => Object.fromEntries(['skin', 'hair', 'shirt', 'bg'].map((k) => [k, $('#c-' + k).value]));
     const mode = () => $('input[name=mode]:checked').value;
     let photoUrl = a.photo ? '/media/' + a.photo : null, face = a.face || null, vrmUrl = a.vrm ? '/media/' + a.vrm : null;
-    const draw = () => { if (S.preview) S.preview.destroy(); $('#prev').innerHTML = ''; S.preview = window.Avatar.create($('#prev'), { mode: mode(), colors: colors(), accent: s.accent, photo: photoUrl, face, vrm: vrmUrl, idle: idle && { url: idle.url, poster: idle.posterUrl }, talking: talking && { url: talking.url, poster: talking.posterUrl } }); };
+    const draw = () => { if (S.preview) S.preview.destroy(); $('#prev').innerHTML = ''; S.preview = window.Avatar.create($('#prev'), { mode: mode(), colors: colors(), accent: s.accent, photo: photoUrl, face, vrm: vrmUrl, idle: idle && { url: idle.url, poster: idle.posterUrl }, talking: talking && { url: talking.url, poster: talking.posterUrl }, simliToken: mode() === 'simli' ? '/api/b/' + encodeURIComponent(S.bot.key) + '/simli' : undefined }); };
     draw();
     $$('input[name=mode]').forEach((r) => (r.onchange = () => { $('#colorBox').hidden = mode() !== 'animated'; $('#photoBox').hidden = mode() !== 'photo'; $('#videoBox').hidden = mode() !== 'video'; $('#vrmBox').hidden = mode() !== '3d'; $('#simliBox').hidden = mode() !== 'simli'; draw(); }));
     $('#vrmFile').onchange = () => {
