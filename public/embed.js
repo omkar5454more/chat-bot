@@ -574,6 +574,7 @@
   api('/config?page=' + encodeURIComponent(params.get('page') || '')).then(async (c) => {
     S.cfg = c;
     if (!inWidget && c.fullVideo) $('#app').classList.add('story', 'pagestory');
+    if (c.subtitles === false) $('#app').classList.add('nosubs');
     document.documentElement.style.setProperty('--acc', c.accent || '#e4002b');
     document.title = c.company + ' · Video assistant';
     $('#botName').textContent = c.company; $('#hudName').textContent = c.company; $('#botSub').textContent = c.tagline || '';

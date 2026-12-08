@@ -160,7 +160,7 @@ app.get('/api/b/:key/config', wrap(async (req, res) => {
     avatar: tavusOn ? { ...av, mode: 'tavus', tavusUrl: `/api/b/${b.key}/tavus` } : simliOn ? { ...av, mode: 'simli', simliToken: `/api/b/${b.key}/simli` } : { ...av, mode: av.mode === 'photo' && !(photo && face) ? 'orb' : (av.mode === 'video' || av.mode === 'orb') && role('idle') && role('talking') ? 'video' : av.mode === 'video' ? 'orb' : av.mode === '3d' && !vrm ? 'orb' : av.mode, vrm: vrm ? '/media/' + vrm : null, photo: photo ? '/media/' + photo : null, face: photo ? face : null, idle: role('idle'), talking: role('talking'), videoFace: role('idle') ? videoFace || null : null, videoLips: role('idle') && videoLips ? { ...videoLips, sheet: '/media/' + videoLips.sheet } : null },
     intro: clipOut(pageClip(clips, req.query.page)) || role('intro'),
     pageVideo: !!pageClip(clips, req.query.page),
-    fullVideo: !!s.fullVideo,
+    fullVideo: !!s.fullVideo, subtitles: s.subtitles !== false,
     explainPage: !!s.explainPage, tour: s.explainPage ? (['auto', 'ask', 'off'].includes(s.tour) ? s.tour : 'auto') : 'off',
     chips: (starters.length ? starters : fromClips.length ? fromClips : ['What services do you offer?', 'Can I see your work?', 'How much does it cost?', 'How do we get started?']).slice(0, 6),
     actions: { email: s.email || '', phone: s.phone || '', whatsapp: String(s.whatsapp || '').replace(/[^\d]/g, ''), booking: /^https:\/\//i.test(s.bookingUrl || '') ? s.bookingUrl : '' },
@@ -445,6 +445,7 @@ A.patch('/bots/:id', wrap(async (req, res) => {
     if ('voiceOn' in s) out.voiceOn = !!s.voiceOn;
     if ('explainPage' in s) out.explainPage = !!s.explainPage;
     if ('fullVideo' in s) out.fullVideo = !!s.fullVideo;
+    if ('subtitles' in s) out.subtitles = !!s.subtitles;
     if ('leadForm' in s) out.leadForm = !!s.leadForm;
     if (['auto', 'ask', 'off'].includes(s.tour)) out.tour = s.tour;
     if ('starters' in s) out.starters = lines(s.starters).map((x) => x.slice(0, 80)).slice(0, 6);
