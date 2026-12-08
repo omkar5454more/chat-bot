@@ -596,15 +596,39 @@
         const LAG = 0.35, finish = () => { if (simTok !== tok) return; simTok = null; simT0 = 0; simAwait = false; setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); };
         let tEnd = 0, sent = 0;
         simT0 = 0; simAwait = true;
-        // A short head start: begin once the second part is ready too (at most 2.5 s), so the voice doesn't stall
-        // after the first sentence while the next one is still being made. Cached answers are ready at once.
-        if (items.length > 1) { await Promise.race([Promise.all(items.slice(0, 2)), new Promise((r) => setTimeout(r, 2500))]); if (simTok !== tok) return true; }
-        for (const p of items) {
-          let it = null; try { it = await p; } catch {}
+        // Each part is decoded as soon as it arrives. On a slow server the voice can be made about as fast as it
+        // plays, so starting right after the first sentence leaves gaps between sentences. Instead, measure how fast
+        // this answer's voice is being made and start once enough is ready that the rest arrives in time (at most
+        // 3 s of extra wait). Cached answers are all ready at once and start immediately.
+        const t0 = performance.now(), chars = cb.chars || [];
+        const got = items.map(() => null); // { it, d, at } once a part is ready; false if it failed
+        const dec = items.map((p, i) => Promise.resolve(p).then((it) => (it && it.url ? sim.pcm(it.url, true).then((d) => ({ it, d })) : null)).catch(() => null)
+          .then((x) => { got[i] = x ? { ...x, at: performance.now() } : false; return got[i]; }));
+        const secsOf = (g) => g.d.pcm.length / 16000;
+        const readyToStart = () => {
+          if (got[0] === null) return false;
+          if (!got[0] || got.every((g) => g !== null)) return true;
+          // Voice-seconds made per second of waiting, and seconds of speech per character, from the parts so far.
+          const done = got.filter(Boolean), made = done.reduce((a, g) => a + secsOf(g), 0);
+          const rate = made / Math.max(0.2, (Math.max(...done.map((g) => g.at)) - t0) / 1000);
+          const perChar = made / Math.max(1, done.reduce((a, g, k) => a + (chars[got.indexOf(g)] || 40), 0));
+          // Simulate playing from now: each missing part must be made before the speech before it runs out.
+          let play = 0, make = 0;
+          for (let i = 0; i < got.length; i++) {
+            const g = got[i], secs = g ? secsOf(g) : (chars[i] || 40) * perChar;
+            if (!g) { make += secs / Math.max(0.05, rate); if (make > play + 0.15) return false; }
+            play += secs;
+          }
+          return true;
+        };
+        await dec[0];
+        while (simTok === tok && !readyToStart() && performance.now() - (got[0] ? got[0].at : t0) < 3000) await Promise.race([...dec.filter((_, i) => got[i] === null), new Promise((r) => setTimeout(r, 150))]);
+        if (simTok !== tok) return true;
+        for (let i = 0; i < items.length; i++) {
+          const g = await dec[i];
           if (simTok !== tok) return true;
-          if (!it || !it.url) break;
-          let d; try { d = await sim.pcm(it.url, true); } catch { break; }
-          if (simTok !== tok) return true;
+          if (!g) break;
+          const { it, d } = g;
           const now = simT0 ? (performance.now() - simT0) / 1000 : 0;
           const start = sent ? Math.max(tEnd, now) : 0; // if Simli ran out of audio, this clip starts as it arrives
           if (!sim.push(d.pcm)) break;

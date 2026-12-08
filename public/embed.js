@@ -168,7 +168,7 @@
     // Live lip-sync: hand the whole answer over at once, so the face speaks it as one flowing stream.
     if (S.av.mode === 'simli' && S.av.speakSeq) {
       S.partPos = null;
-      const live = await S.av.speakSeq(parts.map(get), { onWord: captionWords, onEnd: () => { if (S.sayTok !== tok) return; S.sayTok = null; cb.onEnd(); } });
+      const live = await S.av.speakSeq(parts.map(get), { chars: parts.map((p) => p.length), onWord: captionWords, onEnd: () => { if (S.sayTok !== tok) return; S.sayTok = null; cb.onEnd(); } });
       if (live || S.sayTok !== tok) return;
       S.partPos = { i: 0, n: parts.length }; // the live face isn't available: play it here, part by part
     }
@@ -340,6 +340,7 @@
     const list = S.cfg.fillers || [], english = !S.lang || S.lang === 'auto' || S.lang === 'en';
     const t = list.length && S.cfg.voice === 'local' && !S.muted && S.av && english ? setTimeout(async () => {
       if (off) return;
+      S.fillerTurn = S.turn;
       const line = list[(S.turn + Math.floor(Math.random() * list.length)) % list.length];
       const sp = await api('/say', { text: line }).catch(() => null); if (off || !sp || !sp.url) return;
       playing = new Promise((done) => { S.av.speak(sp.url, sp.alignment, { onWord: () => {}, onEnd: () => done(), onBlocked: () => done() }); setTimeout(done, 3500); });
@@ -384,7 +385,9 @@
     S.busy = true; S.lastQ = text; S.turn++; $('#q').value = ''; bubble('u', text);
     const wait = typing(); stopAll(); setPoints(null);
     // Like a person: lean in to think, and if the answer takes a moment, say so out loud instead of going quiet.
-    think(true); const filler = fillerAfter(800);
+    // Only when the answer is really slow (2.5 s), and at most every third question, so it never sounds repetitive.
+    const slowOk = !S.fillerTurn || S.turn - S.fillerTurn >= 3;
+    think(true); const filler = slowOk ? fillerAfter(2500) : { cancel() {}, async done() {} };
     // In the story the question shows as a caption while the answer is on its way.
     $('#choices').hidden = true;
     if (story) { stage.classList.add('loading'); caption(text); } else caption('');

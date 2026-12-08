@@ -53,14 +53,17 @@ const speakable = (text) => { const s = String(text || ''); const latin = (s.mat
 // The voice is made at roughly real time on a laptop CPU (measured ~0.85x), one part after another, while the
 // earlier parts play. So every part must be finished before the parts ahead of it have been heard: the first part
 // is short (speech starts fast) and each next part may only be a little longer than everything said so far allows.
-const FIRST = 42, RATE = 0.9, BREATH = 6; // RATE: seconds to make one second of speech (with margin); BREATH: ~0.4 s pause, in characters
+const RATE = 0.9, BREATH = 6; // RATE: seconds to make one second of speech (with margin); BREATH: ~0.4 s pause, in characters
+// On a shared host (Vercel) the voice is made about as slowly as it plays, so the first part is only a few words:
+// the face starts talking within about a second while the rest is made in parallel.
+const firstLen = () => (cfg.shared ? 24 : 42);
 function parts(text) {
   let rest = String(text || '').replace(/\s+/g, ' ').trim();
   const out = []; let said = 0;
   while (rest) {
     const i = out.length;
     // part 0 is short so speech starts fast; part i may only be as long as can be made while the parts before it play
-    const budget = Math.round(i === 0 ? FIRST : said * (1 / RATE - 1) + out[0].length + BREATH * i);
+    const budget = Math.round(i === 0 ? firstLen() : said * (1 / RATE - 1) + out[0].length + BREATH * i);
     let k = rest.length;
     if (rest.length > budget * 1.15) {
       // end at a sentence or comma break inside the budget if there is one (natural), else at the last word that fits
