@@ -409,6 +409,77 @@
     return api;
   }
 
+  // Live face by Tavus: a real face streamed over a Daily video call. It says our answer text in its own voice with
+  // matching lips (Tavus "echo" mode: no Tavus AI, no listening). Connects on the visitor's first tap, key press or
+  // answer; the conversation is ended when the page closes, so it stops spending Tavus minutes.
+  function tavusRenderer(root, startUrl) {
+    const video = document.createElement('video'); video.className = 'av-live'; video.autoplay = true; video.playsInline = true; video.muted = true;
+    const audioEl = document.createElement('audio'); audioEl.autoplay = true;
+    root.append(video, audioEl);
+    let call = null, conv = null, ready = false, pending = null, dead = false, faceIn = null;
+    const endConv = () => { if (!conv) return; try { navigator.sendBeacon(startUrl + '/end', new Blob([JSON.stringify({ id: conv.id })], { type: 'application/json' })); } catch {} conv = null; };
+    const down = () => { const c = call, was = ready || c; ready = false; call = null; root.classList.remove('simli-on'); endConv(); if (c) c.destroy().catch(() => {}); if (was && !dead) rearm(); };
+    function rearm() { removeEventListener('pointerdown', warm); removeEventListener('keydown', warm); addEventListener('pointerdown', warm, { once: true }); addEventListener('keydown', warm, { once: true }); }
+    const loadDaily = () => window.Daily ? Promise.resolve(window.Daily) : new Promise((ok, bad) => {
+      const sc = document.createElement('script'); sc.src = 'https://unpkg.com/@daily-co/daily-js'; sc.onload = () => ok(window.Daily); sc.onerror = () => bad(new Error('video library did not load')); document.head.append(sc);
+    });
+    function connect() {
+      if (ready) return Promise.resolve(true);
+      if (pending || dead) return pending || Promise.resolve(false);
+      pending = (async () => {
+        const D = await loadDaily();
+        const r = await fetch(startUrl, { method: 'POST' });
+        if (!r.ok) { if (r.status === 400) dead = true; throw new Error('start ' + r.status); }
+        conv = await r.json();
+        const c = D.createCallObject({ audioSource: false, videoSource: false });
+        call = c;
+        const got = new Promise((ok) => { faceIn = ok; });
+        c.on('track-started', (e) => {
+          if (call !== c || !e || !e.participant || e.participant.local || !e.track) return;
+          if (e.track.kind === 'video') { video.srcObject = new MediaStream([e.track]); video.play().catch(() => {}); if (faceIn) faceIn(true); }
+          if (e.track.kind === 'audio') { audioEl.srcObject = new MediaStream([e.track]); audioEl.play().catch(() => {}); }
+        });
+        c.on('app-message', (e) => {
+          const d = e && e.data; if (call !== c || !d || d.message_type !== 'conversation') return;
+          const who = d.properties && d.properties.role; if (who && who !== 'pal' && who !== 'replica') return;
+          if (d.event_type === 'conversation.started_speaking' && api.onSpeaking) api.onSpeaking();
+          if (d.event_type === 'conversation.stopped_speaking' && api.onStopped) api.onStopped();
+        });
+        c.on('left-meeting', () => { if (call === c) down(); });
+        c.on('error', () => { if (call === c) down(); });
+        c.on('participant-left', (e) => { if (call === c && e && e.participant && !e.participant.local) down(); });
+        await c.join({ url: conv.url, startAudioOff: true, startVideoOff: true });
+        // The face joins a few seconds after us: wait for its video (at most 25 s).
+        const ok = await Promise.race([got, new Promise((t) => setTimeout(() => t(false), 25000))]);
+        if (call !== c || !ok) { if (call === c) down(); return false; }
+        ready = true; root.classList.add('simli-on'); audioEl.play().catch(() => {});
+        return true;
+      })().catch((e) => { console.warn('[avatar] live face unavailable:', e && (e.message || e)); down(); return false; }).finally(() => { pending = null; });
+      return pending;
+    }
+    const warm = () => { connect(); };
+    addEventListener('pointerdown', warm, { once: true }); addEventListener('keydown', warm, { once: true });
+    addEventListener('pagehide', endConv);
+    const send = (event_type, properties) => { if (call && conv) call.sendAppMessage({ message_type: 'conversation', event_type, conversation_id: conv.id, ...(properties ? { properties } : {}) }, '*'); };
+    const api = {
+      onSpeaking: null, onStopped: null,
+      get ready() { return ready; },
+      connect,
+      // Says the text; resolves false when the face couldn't connect in time (the caller then uses another voice).
+      async say(text) {
+        if (!ready && !(await Promise.race([connect(), new Promise((t) => setTimeout(() => t(false), 30000))]))) return false;
+        if (!ready) return false;
+        audioEl.play().catch(() => {});
+        send('conversation.echo', { modality: 'text', text: String(text).slice(0, 4000), done: true });
+        return true;
+      },
+      clear() { try { send('conversation.interrupt'); } catch {} },
+      setMuted(m) { audioEl.muted = m; },
+      destroy() { dead = true; removeEventListener('pointerdown', warm); removeEventListener('keydown', warm); removeEventListener('pagehide', endConv); down(); },
+    };
+    return api;
+  }
+
   function create(container, opts) {
     const colors = { skin: '#c68863', hair: '#2b1d16', shirt: '#e4002b', bg: '#111111', ...(opts.colors || {}) };
     const audio = new Audio(); audio.preload = 'auto';
@@ -416,8 +487,9 @@
     // Real person (video) with face points: the closed-mouth video plays and the voice opens the mouth, so the lips match.
     const realLips = opts.mode === 'video' && opts.idle && opts.videoLips;
     const vidLip = !realLips && opts.mode === 'video' && opts.idle && opts.videoFace;
-    let mode = realLips ? 'lips' : vidLip ? 'photo' : opts.mode === 'video' && opts.idle && opts.talking ? 'video' : opts.mode === 'photo' && opts.photo && opts.face ? 'photo' : opts.mode === 'animated' ? 'animated' : opts.mode === '3d' && opts.vrm ? '3d' : opts.mode === 'simli' && opts.simliToken ? 'simli' : 'orb';
-    let photo = null, orb = null, three = null, lips = null, sim = null, talkAmt = 0, lastTalk = 0;
+    let mode = realLips ? 'lips' : vidLip ? 'photo' : opts.mode === 'video' && opts.idle && opts.talking ? 'video' : opts.mode === 'photo' && opts.photo && opts.face ? 'photo' : opts.mode === 'animated' ? 'animated' : opts.mode === '3d' && opts.vrm ? '3d' : opts.mode === 'simli' && opts.simliToken ? 'simli' : opts.mode === 'tavus' && opts.tavusUrl ? 'tavus' : 'orb';
+    let tavHeard = false;
+    let photo = null, orb = null, three = null, lips = null, sim = null, tav = null, talkAmt = 0, lastTalk = 0;
     // Live lip-sync: when the clip was sent, a timer stands in for the audio clock (captions) and the end of speech.
     let simT0 = 0, simTok = null, simEndT = 0, simAwait = false;
     let parts = null, idleV = null, talkV = null, raf = 0, cur = { ...SHAPES.rest }, al = null, idx = 0, words = [], wordIdx = -1, onWord = null, onEnd = null, speaking = false, blinkAt = 0, t0 = performance.now(), synth = null, synthT0 = 0;
@@ -452,6 +524,11 @@
       sim = simliRenderer(root, opts.simliToken);
       // Captions start when Simli actually starts speaking, not when the audio was sent.
       sim.onSpeaking = () => { if (simTok && simAwait) { simAwait = false; simT0 = performance.now(); } };
+    } else if (mode === 'tavus') {
+      orb = orbRenderer(root, opts.accent);
+      tav = tavusRenderer(root, opts.tavusUrl);
+      // Captions start when the face actually starts speaking.
+      tav.onSpeaking = () => { tavHeard = true; if (simTok && simAwait) { simAwait = false; simT0 = performance.now(); } };
     } else if (mode === 'orb') {
       orb = orbRenderer(root, opts.accent || (opts.colors && opts.colors.accent));
     } else if (mode === '3d') {
@@ -482,7 +559,7 @@
 
     function frame(now) {
       raf = requestAnimationFrame(frame);
-      if (mode === 'simli') { if (!sim.ready) orb.draw(speaking ? 0.35 + 0.25 * Math.sin(now / 90) : 0, (now - t0) / 1000, speaking ? 1 : 0, reduce); }
+      if (mode === 'simli' || mode === 'tavus') { if (!(sim || tav).ready) orb.draw(speaking ? 0.35 + 0.25 * Math.sin(now / 90) : 0, (now - t0) / 1000, speaking ? 1 : 0, reduce); }
       else if (mode === 'animated' || mode === 'photo' || mode === 'orb' || mode === '3d' || mode === 'video' || mode === 'lips') {
         // idle life: breathing sway and blinking
         const t = (now - t0) / 1000;
@@ -642,6 +719,26 @@
         wait();
         return true;
       },
+      // Live face (Tavus): it speaks the whole answer text in its own voice. Captions follow estimated timing from
+      // the moment it starts. Resolves false when the face isn't available (the caller then speaks it another way).
+      async speakLive(text, cb = {}) {
+        this.stop();
+        if (!tav || !text) return false;
+        const tok = {}; simTok = tok; simAwait = true; simT0 = 0;
+        const chars = [...text], starts = [], ends = []; let t = 0;
+        for (const ch of chars) { const d = /\s/.test(ch) ? 0.05 : /[.,!?;:]/.test(ch) ? 0.2 : 0.058; starts.push(t); t += d; ends.push(t); }
+        al = { chars, starts, ends }; idx = 0; words = buildWords(al); wordIdx = -1; onWord = cb.onWord || null; onEnd = cb.onEnd || null;
+        setTalking(true);
+        const finish = () => { if (simTok !== tok) return; simTok = null; simT0 = 0; simAwait = false; clearTimeout(simEndT); setTalking(false); if (onWord && words.length) onWord(words.length - 1, words); const f = onEnd; onEnd = null; if (f) f(); };
+        tavHeard = false;
+        const ok = await tav.say(text);
+        if (simTok !== tok) return true;
+        if (!ok) { simTok = null; simAwait = false; setTalking(false); onEnd = null; return false; }
+        tav.onStopped = () => { if (simTok === tok && tavHeard) finish(); };
+        // Safety net in case the "stopped speaking" message never arrives.
+        simEndT = setTimeout(finish, (t + 15) * 1000);
+        return true;
+      },
       // Free voice: the browser's built-in speech. Spoken sentence by sentence (Chrome's online voices stop
       // after ~15 s of one utterance). The mouth follows estimated timing, re-synced on every word boundary.
       speakText(text, cb = {}) {
@@ -676,10 +773,10 @@
         return { t: audio.currentTime || 0, d: audio.duration || (al ? al.ends[al.ends.length - 1] : 1) || 1 };
       },
       setThinking(on) { thinking = !!on; },
-      stop() { audio.pause(); env = 0; if (synth) { synth = null; speechSynthesis.cancel(); } if (simTok || simT0) { simTok = null; simT0 = 0; simAwait = false; clearTimeout(simEndT); if (sim) sim.clear(); } if (speaking) setTalking(false); onEnd = null; },
-      setMuted(m) { audio.muted = m; if (sim) sim.setMuted(m); if (m && synth) this.stop(); },
+      stop() { audio.pause(); env = 0; if (synth) { synth = null; speechSynthesis.cancel(); } if (simTok || simT0) { simTok = null; simT0 = 0; simAwait = false; clearTimeout(simEndT); if (sim) sim.clear(); if (tav) tav.clear(); } if (speaking) setTalking(false); onEnd = null; },
+      setMuted(m) { audio.muted = m; if (sim) sim.setMuted(m); if (tav) tav.setMuted(m); if (m && synth) this.stop(); },
       get speaking() { return speaking; },
-      destroy() { this.stop(); cancelAnimationFrame(raf); if (actx) actx.close().catch(() => {}); if (photo) photo.destroy(); if (lips) lips.destroy(); if (orb) orb.destroy(); if (three) three.destroy(); if (sim) sim.destroy(); root.remove(); },
+      destroy() { this.stop(); cancelAnimationFrame(raf); if (actx) actx.close().catch(() => {}); if (photo) photo.destroy(); if (lips) lips.destroy(); if (orb) orb.destroy(); if (three) three.destroy(); if (sim) sim.destroy(); if (tav) tav.destroy(); root.remove(); },
     };
   }
   // Voices load asynchronously in Chrome: ask early so the best one is ready for the first answer.

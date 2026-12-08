@@ -52,6 +52,14 @@ module.exports = {
     maxIdleSecs: num(process.env.SIMLI_MAX_IDLE_SECS, 90),
   },
 
+  // Tavus (optional): a live face that speaks the assistant's answers with its own voice and matching lips.
+  // The key stays here; each visitor gets one short conversation, ended when they leave.
+  tavus: {
+    key: process.env.TAVUS_API_KEY || '',
+    faceId: process.env.TAVUS_FACE_ID || 'refaf3628ea7', // stock face "Evan" until another is picked in Avatar & voice
+    maxCallSecs: num(process.env.TAVUS_MAX_CALL_SECS, 300),
+  },
+
   // Concurrency: how many calls of each kind run at once across all bots.
   // Extra requests wait in a queue up to queueWaitMs, then get a friendly "busy" reply.
   limits: {

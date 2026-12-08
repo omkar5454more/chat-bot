@@ -353,6 +353,7 @@
       <div class="cols"><div>
         <div class="box"><h2>Look</h2><div class="radio">
           <label><input type="radio" name="mode" value="simli" ${curMode === 'simli' ? 'checked' : ''}><span><strong>Live lip-sync (Simli)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face whose lips match every word, streamed by Simli (paid per minute after Simli's free minutes). Needs SIMLI_API_KEY in .env and the natural voice on.${S.me.simli ? '' : ' <b>No Simli key is set yet, so visitors see the presenter videos or the orb.</b>'}</span></span></label>
+          <label><input type="radio" name="mode" value="tavus" ${curMode === 'tavus' ? 'checked' : ''}><span><strong>Live face (Tavus)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face that speaks each answer in its own voice with matching lips, streamed by Tavus (free plan: about 20 minutes a month, 5 minutes per visitor, one visitor at a time). Needs TAVUS_API_KEY in .env.${S.me.tavus ? '' : ' <b>No Tavus key found.</b>'}</span></span></label>
           <label><input type="radio" name="mode" value="video" ${curMode === 'video' ? 'checked' : ''}><span><strong>Real person (video)</strong> <span class="tag red">Most realistic</span><br><span class="hint">Two short phone videos of someone on your team. The assistant shows the listening video while idle and the talking video while it speaks.</span></span></label>
           <label><input type="radio" name="mode" value="3d" ${curMode === '3d' ? 'checked' : ''}><span><strong>3D character</strong> <span class="tag ink">Lip-sync</span><br><span class="hint">A 3D presenter whose lips move with every answer, plus blinking and head movement. Make a realistic one from a selfie (Avaturn) or a stylised one (VRoid Studio).</span></span></label>
           <label><input type="radio" name="mode" value="orb" ${curMode === 'orb' ? 'checked' : ''}><span><strong>Voice orb</strong><br><span class="hint">A glowing orb in your brand colour that pulses with the voice. Clean and modern, nothing to set up.</span></span></label>
@@ -363,6 +364,11 @@
           <label for="simliFace">Simli face ID</label>
           <input id="simliFace" value="${esc(a.simliFace || '')}" placeholder="Empty: Simli's stock face, or SIMLI_FACE_ID from .env" maxlength="64">
           <p class="hint">Create your presenter's face at app.simli.com (a paid Simli plan, ready in about 4 hours), then paste its face ID here. Each visitor's live session is capped at 10 minutes and ends after 90 seconds of silence.</p>
+        </div>
+        <div id="tavusBox" ${curMode === 'tavus' ? '' : 'hidden'}>
+          <label for="tavusFace">Tavus face</label>
+          <select id="tavusFace"><option value="">Evan (default)</option></select>
+          <p class="hint">The preview here shows the orb, so it doesn't use Tavus minutes; open the chat to see the live face. Each visitor's conversation is capped at 5 minutes.</p>
         </div>
         <div id="videoBox" ${curMode === 'video' ? '' : 'hidden'}>
           <details class="tips" ${idle && talking ? '' : 'open'}><summary>How to record (2 minutes, any phone)</summary><ul>
@@ -415,7 +421,8 @@
     let photoUrl = a.photo ? '/media/' + a.photo : null, face = a.face || null, vrmUrl = a.vrm ? '/media/' + a.vrm : null;
     const draw = () => { if (S.preview) S.preview.destroy(); $('#prev').innerHTML = ''; S.preview = window.Avatar.create($('#prev'), { mode: mode(), colors: colors(), accent: s.accent, photo: photoUrl, face, vrm: vrmUrl, idle: idle && { url: idle.url, poster: idle.posterUrl }, talking: talking && { url: talking.url, poster: talking.posterUrl }, simliToken: mode() === 'simli' ? '/api/b/' + encodeURIComponent(S.bot.key) + '/simli' : undefined }); };
     draw();
-    $$('input[name=mode]').forEach((r) => (r.onchange = () => { $('#colorBox').hidden = mode() !== 'animated'; $('#photoBox').hidden = mode() !== 'photo'; $('#videoBox').hidden = mode() !== 'video'; $('#vrmBox').hidden = mode() !== '3d'; $('#simliBox').hidden = mode() !== 'simli'; draw(); }));
+    $$('input[name=mode]').forEach((r) => (r.onchange = () => { $('#colorBox').hidden = mode() !== 'animated'; $('#photoBox').hidden = mode() !== 'photo'; $('#videoBox').hidden = mode() !== 'video'; $('#vrmBox').hidden = mode() !== '3d'; $('#simliBox').hidden = mode() !== 'simli'; $('#tavusBox').hidden = mode() !== 'tavus'; draw(); }));
+    if (S.me.tavus) api('/tavus/faces').then((fs) => { const sel = $('#tavusFace'); if (!sel) return; sel.innerHTML = '<option value="">Evan (default)</option>' + fs.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join(''); sel.value = a.tavusFace || ''; }).catch(() => {});
     $('#vrmFile').onchange = () => {
       const f = $('#vrmFile').files[0]; if (!f) return;
       const fd = new FormData(); fd.append('vrm', f);
@@ -472,7 +479,7 @@
     if ($('#avGender')) { fillVoices(); $('#avGender').onchange = fillVoices; }
     $('#saveAv').onclick = () => busy($('#saveAv'), async () => {
       const m = mode() === 'photo' && !face ? 'orb' : mode();
-      await api(B(), { method: 'PATCH', body: { settings: { voiceOn: $('#voiceOn').checked, avatar: { mode: m, simliFace: $('#simliFace').value.trim(), ...colors(), ...(eleven ? { voiceId: $('#voiceId').value } : {}), ...(localV ? { localVoice: $('#localVoice').value, gender: $('#avGender').value } : {}) } } } });
+      await api(B(), { method: 'PATCH', body: { settings: { voiceOn: $('#voiceOn').checked, avatar: { mode: m, simliFace: $('#simliFace').value.trim(), tavusFace: $('#tavusFace') ? $('#tavusFace').value : '', ...colors(), ...(eleven ? { voiceId: $('#voiceId').value } : {}), ...(localV ? { localVoice: $('#localVoice').value, gender: $('#avGender').value } : {}) } } } });
       toast(m === 'video' && !(idle && talking) ? 'Saved. Upload both videos to switch on the real-person look.' : 'Saved'); reload();
     });
     if ($('#clone')) $('#clone').onclick = () => busy($('#clone'), async () => { const r = await api(`${B()}/clone-voice`, { body: {} }); toast(`Voice cloned from ${r.seconds} s of audio`); reload(); });

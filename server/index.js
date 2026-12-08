@@ -147,14 +147,17 @@ app.get('/api/b/:key/config', wrap(async (req, res) => {
   res.set({ 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
   const starters = (s.starters || []).filter(Boolean);
   const fromClips = clips.filter((c) => c.role === 'answer' && c.triggers[0]).map((c) => c.triggers[0]);
-  const { photo, face, vrm, videoFace, videoLips, simliFace, ...av } = s.avatar;
+  const { photo, face, vrm, videoFace, videoLips, simliFace, tavusFace, ...av } = s.avatar;
   // Live lip-sync (Simli) needs the key and a voice made on this server (its audio drives the face).
   // Without them the bot falls back to the presenter videos, or the orb.
   const simliOn = av.mode === 'simli' && simliReady(b, left);
   if (av.mode === 'simli' && !simliOn) av.mode = role('idle') && role('talking') ? 'video' : 'orb';
+  // Tavus speaks the answer text with its own voice, so it needs only the key and a bot that still has messages left.
+  const tavusOn = av.mode === 'tavus' && !!cfg.tavus.key && left.messages > 0;
+  if (av.mode === 'tavus' && !tavusOn) av.mode = role('idle') && role('talking') ? 'video' : 'orb';
   res.json({
     name: b.name, company: s.company || b.name, greeting: s.greeting, tagline: s.tagline, accent: s.accent, position: s.position,
-    avatar: simliOn ? { ...av, mode: 'simli', simliToken: `/api/b/${b.key}/simli` } : { ...av, mode: av.mode === 'photo' && !(photo && face) ? 'orb' : (av.mode === 'video' || av.mode === 'orb') && role('idle') && role('talking') ? 'video' : av.mode === 'video' ? 'orb' : av.mode === '3d' && !vrm ? 'orb' : av.mode, vrm: vrm ? '/media/' + vrm : null, photo: photo ? '/media/' + photo : null, face: photo ? face : null, idle: role('idle'), talking: role('talking'), videoFace: role('idle') ? videoFace || null : null, videoLips: role('idle') && videoLips ? { ...videoLips, sheet: '/media/' + videoLips.sheet } : null },
+    avatar: tavusOn ? { ...av, mode: 'tavus', tavusUrl: `/api/b/${b.key}/tavus` } : simliOn ? { ...av, mode: 'simli', simliToken: `/api/b/${b.key}/simli` } : { ...av, mode: av.mode === 'photo' && !(photo && face) ? 'orb' : (av.mode === 'video' || av.mode === 'orb') && role('idle') && role('talking') ? 'video' : av.mode === 'video' ? 'orb' : av.mode === '3d' && !vrm ? 'orb' : av.mode, vrm: vrm ? '/media/' + vrm : null, photo: photo ? '/media/' + photo : null, face: photo ? face : null, idle: role('idle'), talking: role('talking'), videoFace: role('idle') ? videoFace || null : null, videoLips: role('idle') && videoLips ? { ...videoLips, sheet: '/media/' + videoLips.sheet } : null },
     intro: clipOut(pageClip(clips, req.query.page)) || role('intro'),
     pageVideo: !!pageClip(clips, req.query.page),
     explainPage: !!s.explainPage, tour: s.explainPage ? (['auto', 'ask', 'off'].includes(s.tour) ? s.tour : 'auto') : 'off',
@@ -184,6 +187,44 @@ app.post('/api/b/:key/simli', wrap(async (req, res) => {
   const j = await r.json();
   if (j.warnings && j.warnings.length) console.warn('[simli]', j.warnings.join('; '));
   res.set('Cache-Control', 'no-store').json({ token: j.session_token });
+}));
+
+// Live face (Tavus): one short conversation per visitor. Its "echo" setup makes the face say exactly our answer
+// text (Gemini still writes the answers). The key never leaves this server. The free plan allows one conversation
+// at a time, so a visitor's previous conversation is ended before a new one starts, and every one is time-capped.
+const TAVUS = 'https://tavusapi.com/v2';
+const tavusFetch = (path, opts = {}) => fetch(TAVUS + path, { ...opts, headers: { 'x-api-key': cfg.tavus.key, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15000) });
+let tavusPalId = null;
+async function tavusPal(faceId) {
+  if (tavusPalId) return tavusPalId;
+  const NAME = 'Video chatbot (echo)';
+  const l = await tavusFetch('/pals?limit=100');
+  if (l.ok) { const j = await l.json(); const f = (j.data || []).find((p) => (p.pal_name || p.persona_name) === NAME && p.pipeline_mode === 'echo'); if (f) return (tavusPalId = f.pal_id || f.persona_id); }
+  const r = await tavusFetch('/pals', { method: 'POST', body: JSON.stringify({ pal_name: NAME, pipeline_mode: 'echo', default_face_id: faceId }) });
+  if (!r.ok) { console.error('[tavus] create pal', r.status, (await r.text()).slice(0, 300)); throw fail(502, 'Live avatar is unavailable.'); }
+  const j = await r.json(); return (tavusPalId = j.pal_id || j.persona_id);
+}
+const tavusMine = new Map(); // conversation id -> visitor ip (only conversations made here can be ended through this server)
+const tavusEnd = (id) => { tavusMine.delete(id); return tavusFetch(`/conversations/${id}/end`, { method: 'POST' }).catch(() => {}); };
+app.post('/api/b/:key/tavus', wrap(async (req, res) => {
+  const b = publicBot(req), left = capLeft(b);
+  if (b.settings.avatar.mode !== 'tavus' || !cfg.tavus.key || left.messages <= 0) throw fail(400, 'Live avatar is off.');
+  if (U.rateLimited('tavus:' + req.ip, 4)) throw fail(429, 'Please try again in a minute.');
+  for (const [id, ip] of tavusMine) if (ip === req.ip) await tavusEnd(id);
+  const face = b.settings.avatar.tavusFace || cfg.tavus.faceId;
+  const r = await tavusFetch('/conversations', { method: 'POST', body: JSON.stringify({
+    pal_id: await tavusPal(face), face_id: face, conversation_name: 'Chatbot: ' + b.name,
+    properties: { max_call_duration: cfg.tavus.maxCallSecs, participant_left_timeout: 5, participant_absent_timeout: 60 },
+  }) });
+  if (!r.ok) { const t = (await r.text()).slice(0, 300); console.error('[tavus] conversation', r.status, t); throw fail(r.status === 400 && /concurrent/i.test(t) ? 429 : 502, 'Live avatar is busy or unavailable.'); }
+  const j = await r.json();
+  tavusMine.set(j.conversation_id, req.ip);
+  res.set('Cache-Control', 'no-store').json({ id: j.conversation_id, url: j.conversation_url });
+}));
+app.post('/api/b/:key/tavus/end', express.text({ type: '*/*' }), wrap(async (req, res) => {
+  let id = ''; try { id = String((typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {}).id || ''); } catch {}
+  if (tavusMine.has(id)) await tavusEnd(id);
+  res.json({ ok: true });
 }));
 
 // The greeting is fixed text, so its speech is generated once and then served from cache.
@@ -336,7 +377,7 @@ const needAdmin = (req, res, next) => { req.admin = admin(req); if (!req.admin) 
 
 app.get('/api/admin/me', (req, res) => {
   const a = admin(req);
-  res.json({ admin: a, needsSetup: !db.prepare('SELECT 1 FROM admins').get(), claude: !!brain.provider(), ai: brain.provider(), voice: voice.enabled(), localVoice: local.enabled(), simli: !!cfg.simli.key, model: brain.aiName() });
+  res.json({ admin: a, needsSetup: !db.prepare('SELECT 1 FROM admins').get(), claude: !!brain.provider(), ai: brain.provider(), voice: voice.enabled(), localVoice: local.enabled(), tavus: !!cfg.tavus.key, simli: !!cfg.simli.key, model: brain.aiName() });
 });
 app.post('/api/admin/setup', wrap(async (req, res) => {
   if (db.prepare('SELECT 1 FROM admins').get()) throw fail(403, 'Already set up.');
@@ -370,6 +411,13 @@ function usageView(b) {
   };
 }
 
+// The stock Tavus faces this account may use (for the picker in Avatar & voice).
+A.get('/tavus/faces', wrap(async (req, res) => {
+  if (!cfg.tavus.key) return res.json([]);
+  const r = await tavusFetch('/faces?face_type=system&limit=100');
+  if (!r.ok) throw fail(502, 'Tavus is unavailable.');
+  res.json(((await r.json()).data || []).map((f) => ({ id: f.face_id, name: f.face_name })));
+}));
 A.get('/bots', wrap(async (req, res) => res.json(q.bots().map((b) => ({ id: b.id, key: b.key, name: b.name, plan: b.plan, usage: usageView(b) })))));
 A.post('/bots', wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 60) || 'New bot';
@@ -401,7 +449,8 @@ A.patch('/bots/:id', wrap(async (req, res) => {
     if (/^#[0-9a-f]{6}$/i.test(s.accent || '')) out.accent = s.accent;
     if (s.avatar && typeof s.avatar === 'object') {
       const av = { ...(cur.avatar || {}) };
-      if (['orb', 'animated', 'video', 'photo', '3d', 'simli'].includes(s.avatar.mode)) av.mode = s.avatar.mode;
+      if (['orb', 'animated', 'video', 'photo', '3d', 'simli', 'tavus'].includes(s.avatar.mode)) av.mode = s.avatar.mode;
+      if ('tavusFace' in s.avatar) av.tavusFace = /^r[a-z0-9]{6,24}$/i.test(String(s.avatar.tavusFace || '')) ? String(s.avatar.tavusFace) : '';
       if ('simliFace' in s.avatar) av.simliFace = /^[A-Za-z0-9-]{8,64}$/.test(String(s.avatar.simliFace || '')) ? String(s.avatar.simliFace) : '';
       if ('localVoice' in s.avatar && local.VOICES[s.avatar.localVoice]) av.localVoice = s.avatar.localVoice;
       // Who the presenter is: the voice always matches (a man never speaks with a woman's voice, and the other way round).

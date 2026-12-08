@@ -93,6 +93,16 @@
     const quiet = () => { S.speakingNow = false; S.quietAt = Date.now(); if (S.cam) callStatus(''); };
     const cb = { onWord: captionWords, onEnd: () => { quiet(); $('#skip').hidden = true; pts.querySelectorAll('li').forEach((li) => li.classList.add('in')); }, onBlocked: () => { quiet(); caption(text); $('#tapSound').hidden = false; } };
     setTimeout(() => { if (S.speakingNow && S.av && !S.av.speaking && S.cur && S.cur.text === text && !S.sayTok) quiet(); }, 15000); // safety net: never stay deaf
+    // Live face (Tavus): it speaks the answer text itself; if it can't connect, the usual voice takes over.
+    if (S.av && S.av.mode === 'tavus' && !S.muted && S.cfg.voice) {
+      const tok = {}; S.sayTok = tok;
+      S.av.speakLive(text, { onWord: captionWords, onEnd: () => { if (S.sayTok !== tok) return; S.sayTok = null; cb.onEnd(); } }).then((live) => {
+        if (live || S.sayTok !== tok) return;
+        S.sayTok = null;
+        if (speech && speech.parts) speakParts(text, speech.parts, cb); else if (!(window.speechSynthesis && S.av.speakText(text, cb))) { quiet(); caption(text); }
+      });
+      return;
+    }
     if (speech && speech.browser && S.av && !S.muted) speakNative(text, speech, cb);
     else if (speech && speech.parts && S.av && !S.muted) speakParts(text, speech.parts, cb);
     else if (speech && speech.url && S.av && !S.muted) S.av.speak(speech.url, speech.alignment, cb);
@@ -343,7 +353,7 @@
   function fillerAfter(ms) {
     let playing = null, off = false;
     const list = S.cfg.fillers || [], english = !S.lang || S.lang === 'auto' || S.lang === 'en';
-    const t = list.length && S.cfg.voice === 'local' && !S.muted && S.av && english ? setTimeout(async () => {
+    const t = list.length && S.cfg.voice === 'local' && !S.muted && S.av && S.av.mode !== 'tavus' && english ? setTimeout(async () => {
       if (off) return;
       S.fillerTurn = S.turn;
       const line = list[(S.turn + Math.floor(Math.random() * list.length)) % list.length];
@@ -565,7 +575,7 @@
     document.title = c.company + ' · Video assistant';
     $('#botName').textContent = c.company; $('#hudName').textContent = c.company; $('#botSub').textContent = c.tagline || '';
     $('#hudSub').textContent = 'AI video assistant';
-    S.av = window.Avatar.create($('#avwrap'), { mode: c.avatar.mode, colors: c.avatar, idle: c.avatar.idle, talking: c.avatar.talking, photo: c.avatar.photo, face: c.avatar.face, videoFace: c.avatar.videoFace, videoLips: c.avatar.videoLips, vrm: c.avatar.vrm, simliToken: c.avatar.simliToken, accent: c.accent });
+    S.av = window.Avatar.create($('#avwrap'), { mode: c.avatar.mode, colors: c.avatar, idle: c.avatar.idle, talking: c.avatar.talking, photo: c.avatar.photo, face: c.avatar.face, videoFace: c.avatar.videoFace, videoLips: c.avatar.videoLips, vrm: c.avatar.vrm, simliToken: c.avatar.simliToken, tavusUrl: c.avatar.tavusUrl, accent: c.accent });
     // Tapping the presenter puts the visitor straight into the chat box (only when the box is on screen).
     $('#avwrap').addEventListener('click', () => { const q = $('#q'); if (q && q.offsetParent !== null && !q.disabled) q.focus(); });
     const canRec = !!(navigator.mediaDevices && window.MediaRecorder);
