@@ -204,6 +204,11 @@
           <div class="prog" id="upProg" hidden><i></i></div>
           <div class="row"><button class="btn red" id="upBtn">Upload</button><span class="hint" id="upMsg"></span></div>
         </form>
+        <div class="box" id="faceBox">
+          <h2>Face videos (free)</h2>
+          <p class="hint">Turns written answers (script-only clips and taught answers) into videos of your presenter saying them, with real lip-sync. They're made on a free Kaggle GPU that you start when you like, then play instantly for those questions.</p>
+          <div id="faceInfo" class="hint">Loading…</div>
+        </div>
       </div><div>
         <h2>Clips</h2>
         <div class="list" id="clips">${clips.length ? clips.map(clipCard).join('') : '<div class="empty">No clips yet. Upload your first video answer.</div>'}</div>
@@ -228,8 +233,30 @@
       uploadXHR(`/api/admin${B()}/clips`, fd, $('#upProg'), $('#upBtn'), $('#upMsg'), () => { toast(file.files[0] ? 'Uploaded. Processing now.' : 'Saved'); reload(); });
     };
     $('#clips').onclick = clipAction;
+    faceVideos();
     $('#upRole').onchange = () => { $('#upPagesBox').hidden = $('#upRole').value !== 'page'; };
     $('#clips').onchange = (e) => { if (e.target.classList.contains('e-role')) $('.e-pages-box', e.target.closest('.clip')).hidden = e.target.value !== 'page'; };
+  }
+  async function faceVideos() {
+    const box = $('#faceInfo');
+    let r; try { r = await api(`${B()}/render`); } catch (e) { box.textContent = e.message; return; }
+    const site = location.origin, local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+    box.innerHTML = `<ol style="margin:6px 0 0 18px;padding:0;line-height:1.6">
+      <li>Face: ${r.face ? `<strong>${esc(r.face.title)}</strong> ✓` : '<span class="st-failed">none yet.</span> Upload a <em>Talking video</em> in Avatar &amp; voice (Real person). That person\'s face is used.'}</li>
+      <li><strong>${r.waiting}</strong> answer${r.waiting === 1 ? '' : 's'} waiting for a video. Write more as script-only clips here, or teach answers in the Inbox.</li>
+      <li>Render key: <button type="button" class="btn ghost sm" id="rkBtn">${r.hasKey ? 'Make a new key' : 'Make a key'}</button>${r.hasKey ? ' <span class="hint">(a new key stops the old one)</span>' : ''}<div id="rkOut"></div></li>
+      <li>In Kaggle: New Notebook → File → Import notebook → <code>tools/face-videos.ipynb</code>. Settings: Accelerator <em>GPU T4</em>, Internet <em>on</em>. Add-ons → Secrets: <code>RENDER_URL</code> = <code>${esc(site)}</code> and <code>RENDER_KEY</code> = the key. Then Run all.</li>
+    </ol>${local ? '<p class="hint st-failed">This is the laptop copy: Kaggle can\'t reach it. Use the live site\'s admin for the key and RENDER_URL.</p>' : ''}`;
+    $('#rkBtn').onclick = async () => {
+      if (r.hasKey && !confirmKey()) return;
+      try {
+        const { key } = await api(`${B()}/render-key`, { method: 'POST' });
+        $('#rkOut').innerHTML = `<input class="f" readonly id="rkVal" value="${esc(key)}" style="margin-top:6px"><span class="hint">Copy it now: it's shown only once.</span> <button type="button" class="btn ghost sm" id="rkCopy">Copy</button>`;
+        $('#rkCopy').onclick = async () => { try { await navigator.clipboard.writeText(key); toast('Copied'); } catch { $('#rkVal').select(); toast('Select the key and copy it', true); } };
+        r.hasKey = true; $('#rkBtn').textContent = 'Make a new key';
+      } catch (e) { toast(e.message, true); }
+    };
+    function confirmKey() { const b = $('#rkBtn'); if (b.dataset.sure) return true; b.dataset.sure = 1; b.textContent = 'Click again: the old key stops working'; return false; }
   }
   function uploadXHR(url, fd, prog, btn, msg, done) {
     const x = new XMLHttpRequest(); x.open('POST', url);

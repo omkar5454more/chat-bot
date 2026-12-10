@@ -649,6 +649,64 @@ A.delete('/bots/:id/learned/:lid', wrap(async (req, res) => { const b = botOf(re
 A.patch('/bots/:id/log/:lid', wrap(async (req, res) => { const b = botOf(req); db.prepare('UPDATE log SET done=? WHERE id=? AND bot_id=?').run(req.body.done ? 1 : 0, +req.params.lid, b.id); res.json({ ok: true }); }));
 A.post('/bots/:id/draft', wrap(async (req, res) => { const b = botOf(req); res.json({ text: await brain.draftAnswer(b, String(req.body.q || '').slice(0, 600)) }); }));
 
+// ---- face videos made on a free GPU: a notebook the admin starts (Kaggle/Colab) reads the written answers below,
+// speaks them in the bot's voice, lip-syncs the presenter's talking video to them and uploads the result.
+// The notebook signs in with a render key: "<bot key>.<secret>"; only a hash of the secret is stored.
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const faceSource = (clips) => ['talking', 'idle'].map((r) => clips.find((c) => c.role === r && c.status === 'ready' && c.video)).find(Boolean);
+const renderJobs = (b) => [
+  ...q.clips(b.id).filter((c) => c.role === 'answer' && c.status === 'ready' && !c.video && c.say.trim()).map((c) => ({ type: 'clip', id: c.id, title: c.title, text: c.say })),
+  ...q.learned(b.id).filter((l) => !l.clip_id && l.a.trim()).map((l) => ({ type: 'taught', id: l.id, title: l.q, text: l.a })),
+];
+A.get('/bots/:id/render', wrap(async (req, res) => {
+  const b = botOf(req), face = faceSource(q.clips(b.id));
+  res.json({ waiting: renderJobs(b).length, hasKey: !!b.settings.renderKey, face: face ? { title: face.title, url: '/media/' + face.video } : null });
+}));
+A.post('/bots/:id/render-key', wrap(async (req, res) => {
+  const b = botOf(req), secret = crypto.randomBytes(24).toString('base64url');
+  const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
+  cur.renderKey = sha(secret);
+  db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
+  res.json({ key: b.key + '.' + secret }); // shown once; making a new one stops the old one
+}));
+function renderBot(req) {
+  const tok = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim(), dot = tok.indexOf('.');
+  if (cfg.shared && db.sync) { try { db.sync(); } catch {} }
+  const b = dot > 0 ? q.botByKey(tok.slice(0, dot)) : null, want = b && b.settings.renderKey, got = sha(tok.slice(dot + 1));
+  if (!want || want.length !== got.length || !crypto.timingSafeEqual(Buffer.from(want), Buffer.from(got))) throw fail(401, 'Wrong render key. Make a new one in the admin panel (Videos > Face videos).');
+  return b;
+}
+app.get('/api/render/jobs', wrap(async (req, res) => {
+  const b = renderBot(req), face = faceSource(q.clips(b.id)), av = b.settings.avatar || {};
+  res.json({ bot: b.name, voice: av.localVoice || local.DEFAULT_VOICE, face: face ? '/media/' + face.video : null, maxSeconds: b.limits.clipMaxSeconds, jobs: renderJobs(b).slice(0, 100) });
+}));
+app.post('/api/render/:type/:id', (req, res, next) => { try { req.renderBot = renderBot(req); next(); } catch (e) { err(res, e.status || 500, e.message); } }, upload.single('video'), wrap(async (req, res) => {
+  const b = req.renderBot, id = +req.params.id, drop = () => req.file && fs.rm(req.file.path, () => {});
+  if (!req.file) throw fail(400, 'No video file.');
+  if (req.params.type === 'clip') {
+    const c = q.clip(b.id, id);
+    if (!c || c.role !== 'answer') { drop(); throw fail(404, 'That answer no longer exists.'); }
+    if (c.video) { drop(); throw fail(409, 'That answer already has a video.'); }
+    const info = await acceptVideo(b, req.file, c.id);
+    db.prepare('UPDATE clips SET duration=? WHERE id=?').run(info.duration, c.id);
+    fs.renameSync(req.file.path, jobs.incomingPath(c.id)); jobs.enqueue(c.id);
+    return res.json({ ok: true, clip: c.id });
+  }
+  if (req.params.type === 'taught') {
+    const l = db.prepare('SELECT * FROM learned WHERE id=? AND bot_id=?').get(id, b.id);
+    if (!l) { drop(); throw fail(404, 'That taught answer no longer exists.'); }
+    if (l.clip_id) { drop(); throw fail(409, 'That answer already has a video.'); }
+    const info = await acceptVideo(b, req.file);
+    const sort = (db.prepare('SELECT MAX(sort) m FROM clips WHERE bot_id=?').get(b.id).m || 0) + 1;
+    const cid = db.prepare('INSERT INTO clips (bot_id, title, role, pages, triggers, say, status, duration, sort, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(b.id, l.q.slice(0, 120), 'answer', '', JSON.stringify([l.q]), l.a.slice(0, 8000), 'queued', info.duration, sort, Date.now()).lastInsertRowid;
+    db.prepare('UPDATE learned SET clip_id=? WHERE id=?').run(cid, l.id);
+    fs.renameSync(req.file.path, jobs.incomingPath(cid)); jobs.enqueue(cid);
+    return res.json({ ok: true, clip: cid });
+  }
+  drop(); throw fail(404, 'Unknown job type.');
+}));
+
 // ---- photo avatar: a portrait that talks (animated in the visitor's browser)
 const imgUpload = multer({ dest: cfg.dirs.incoming, limits: { fileSize: 12 * 1024 * 1024 } });
 A.post('/bots/:id/avatar-photo', imgUpload.single('photo'), wrap(async (req, res) => {
