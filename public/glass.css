@@ -1,0 +1,123 @@
+/* Liquid glass: a layer over embed.css in the current iOS style.
+   Glass is only for controls that float over content (name pill, button cluster, captions, story choices,
+   chips, actions, composer). Messages, cards and the video stay solid, and glass never sits on glass.
+   The chat scrolls under the floating dock and fades out before it reaches it, so text never shows through text. */
+:root{
+  /* springs: a short one with a small overshoot for presses and pop-ins, a slow one for layout changes */
+  --lg-spring:linear(0,.06 2%,.24 5%,.53 10%,.79 15%,.95 20%,1.03 25%,1.06 30%,1.05 36%,1.02 45%,1 55%,.995 70%,1);
+  --lg-spring-slow:linear(0,.1 5%,.33 12%,.62 22%,.84 34%,.95 46%,1.01 60%,1.005 75%,1);
+  --lg-blur:blur(14px) saturate(190%) brightness(1.06);
+  --lg-hi:rgb(255 255 255/.45);
+  --lg-rim-a:rgb(255 255 255/.7);
+  --lg-rim-b:rgb(255 255 255/.08);
+  --lg-rim-c:rgb(255 255 255/.28);
+  /* over the video: a dark tint, white text */
+  --lg-dark:rgb(24 24 28/.30);
+  /* over the chat: follows light and dark mode */
+  --lg-ui:light-dark(rgb(255 255 255/.55),rgb(44 44 48/.45));
+  --lg-ui-rim-a:light-dark(rgb(255 255 255/.95),rgb(255 255 255/.45));
+  --lg-ui-rim-b:light-dark(rgb(0 0 0/.06),rgb(255 255 255/.06));
+  --lg-shadow:0 6px 20px rgb(0 0 0/.16),0 1px 2px rgb(0 0 0/.10);
+  --dockh:132px;
+}
+
+/* ---------- the recipe ---------- */
+.id,.cluster,.cap .box,.stagectl .icon,.stagectl .pill.ghost,.overlay .pill.ghost,
+.choices button,.choices a,.chips button,.actions a,.actions button,.ask{
+  position:relative;
+  background:linear-gradient(180deg,rgb(255 255 255/.16),rgb(255 255 255/0) 55%),var(--lg-dark);
+  -webkit-backdrop-filter:var(--lg-blur);backdrop-filter:var(--lg-blur);
+  box-shadow:inset 0 1px 0 var(--lg-hi),var(--lg-shadow);
+}
+/* a 1px rim that is brighter where the light hits */
+.id::before,.cluster::before,.cap .box::before,.stagectl .icon::before,.stagectl .pill.ghost::before,.overlay .pill.ghost::before,
+.choices button::before,.choices a::before,.chips button::before,.actions a::before,.actions button::before,.ask::before{
+  content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;
+  background:linear-gradient(160deg,var(--lg-rim-a),var(--lg-rim-b) 42%,var(--lg-rim-c));
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;
+}
+
+/* light glass for chat controls and for the first story choice */
+.chips button,.actions a,.actions button,.ask{
+  background:linear-gradient(180deg,light-dark(rgb(255 255 255/.5),rgb(255 255 255/.10)),rgb(255 255 255/0) 60%),var(--lg-ui);
+}
+.chips button::before,.actions a::before,.actions button::before,.ask::before{background:linear-gradient(160deg,var(--lg-ui-rim-a),var(--lg-ui-rim-b) 45%,var(--lg-ui-rim-a))}
+.choices button,.choices a{background:linear-gradient(180deg,rgb(255 255 255/.6),rgb(255 255 255/.2) 60%),rgb(242 242 247/.8);color:#000}
+.choices .alt{background:linear-gradient(180deg,rgb(255 255 255/.16),rgb(255 255 255/0) 55%),var(--lg-dark);color:#fff}
+
+/* ---------- the video card ---------- */
+.stage{border-radius:32px}
+.widget .stage{border-radius:0}
+.widget .app:not(.story) .stage{border-radius:28px}
+.app.narrow .stage{border-radius:28px}
+
+/* name pill and the button cluster: one capsule each; the buttons inside the cluster are not glass themselves */
+.id{background:linear-gradient(180deg,rgb(255 255 255/.16),rgb(255 255 255/0) 55%),var(--lg-dark)}
+.cluster{display:flex;align-items:center;gap:2px;padding:2px;border-radius:999px;flex:none}
+.cluster .icon,.cluster .langpick{background:none;-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+.cluster .icon{transition:background .2s,transform .45s var(--lg-spring)}
+.cluster .icon:hover{background:rgb(255 255 255/.14)}
+.cluster .icon[aria-pressed="true"]{background:var(--blue)}
+.cluster .langpick{height:44px}
+
+/* captions */
+.cap .box{background:linear-gradient(180deg,rgb(255 255 255/.14),rgb(255 255 255/0) 55%),rgb(24 24 28/.42)}
+
+/* presses: shrink a little, spring back with a small overshoot */
+.icon,.pill,.chips button,.actions a,.actions button,.choices button,.choices a,.ib,.rate button{transition:transform .45s var(--lg-spring),background .2s,filter .2s}
+.icon:active,.ib:active{transform:scale(.88)}
+.pill:active,.chips button:active,.actions a:active,.actions button:active,.choices button:active,.choices a:active{transform:scale(.94)}
+.tap:active{transform:translate(-50%,-50%) scale(.94)}
+
+/* new bubbles, chips and choices rise in, blur to sharp */
+@keyframes lg-rise{from{opacity:0;transform:translateY(10px) scale(.97);filter:blur(6px)}}
+.m,.lead,.handoff{animation:lg-rise .5s var(--lg-spring)}
+.chips button,.actions a,.actions button,.choices button,.choices a{animation:lg-rise .45s var(--lg-spring) both}
+.chips button:nth-child(2),.choices > :nth-child(2){animation-delay:.04s}
+.chips button:nth-child(3),.choices > :nth-child(3){animation-delay:.08s}
+.chips button:nth-child(n+4),.choices > :nth-child(n+4){animation-delay:.12s}
+.widget .app,.app.narrow{transition:grid-template-rows .6s var(--lg-spring-slow)}
+
+/* ---------- chat: content scrolls under a floating dock ---------- */
+.panel{position:relative}
+.chips,.actions,.ask,.fine{background:none;-webkit-backdrop-filter:none;backdrop-filter:none}
+.chips{box-shadow:none;padding:4px 2px 6px}
+.actions{padding:2px 2px 6px}
+.dock{position:absolute;left:0;right:0;bottom:0;z-index:3;padding-inline:inherit;pointer-events:none}
+.dock > *{pointer-events:auto}
+.msgs{
+  padding-bottom:calc(var(--dockh) + 10px);
+  -webkit-mask-image:linear-gradient(#000 calc(100% - var(--dockh) - 30px),#0000 calc(100% - var(--dockh) + 2px));
+  mask-image:linear-gradient(#000 calc(100% - var(--dockh) - 30px),#0000 calc(100% - var(--dockh) + 2px));
+}
+.widget .msgs,.app.narrow .msgs{padding-bottom:calc(var(--dockh) + 10px)}
+.chips button{color:var(--blue);min-height:36px}
+.chips button.pg{background:linear-gradient(180deg,light-dark(rgb(255 255 255/.5),rgb(255 255 255/.10)),rgb(255 255 255/0) 60%),color-mix(in srgb,var(--blue) 14%,var(--lg-ui))}
+.actions .quote{background:var(--blue);color:#fff}
+.actions .quote::before{display:none}
+.chips,.actions{overflow-y:visible;margin-bottom:-4px;padding-bottom:10px}
+
+/* the composer: one glass capsule (26px corners) holding the field and its buttons */
+.ask{margin:2px 0 4px;padding:5px 5px 5px 6px;border-radius:26px}
+.ask input{background:none;box-shadow:none;border-radius:20px;padding:7px 10px}
+.ask input:focus{box-shadow:none}
+.ask:focus-within::before{background:linear-gradient(160deg,color-mix(in srgb,var(--blue) 70%,transparent),color-mix(in srgb,var(--blue) 25%,transparent))}
+.ib.go{width:36px;height:36px}
+.fine{padding-top:0}
+
+/* ---------- edge refraction: Chromium only, switched on by glass.js on capable devices ---------- */
+.lg-refract .id,.lg-refract .cluster,.lg-refract .cap .box{
+  -webkit-backdrop-filter:url(#lg-refract) var(--lg-blur);backdrop-filter:url(#lg-refract) var(--lg-blur);
+}
+
+/* ---------- accessibility ---------- */
+@media (prefers-reduced-transparency:reduce){
+  .id,.cluster,.cap .box,.stagectl .icon,.stagectl .pill.ghost,.overlay .pill.ghost,.choices .alt{background:#1c1c1e;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+  .choices button:not(.alt),.choices a:not(.alt){background:#f2f2f7;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+  .chips button,.actions a,.actions button:not(.quote),.ask{background:var(--bg3);-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+}
+@media (prefers-contrast:more){
+  :root{--lg-dark:rgb(16 16 20/.72);--lg-ui:light-dark(rgb(255 255 255/.92),rgb(36 36 40/.9));--lg-rim-a:#fff;--lg-rim-b:rgb(255 255 255/.5);--lg-rim-c:#fff;--lg-ui-rim-a:light-dark(#000,#fff);--lg-ui-rim-b:light-dark(rgb(0 0 0/.5),rgb(255 255 255/.5))}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
