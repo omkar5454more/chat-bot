@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS answer_cache (
 // Added later: URL paths a "page" clip plays on, one per line.
 try { db.exec("ALTER TABLE clips ADD COLUMN pages TEXT NOT NULL DEFAULT ''"); } catch {}
 
+// Added later: where a clip came from. 'popular' = made automatically from an AI answer many visitors got, so the
+// GPU notebook turns it into a lip-synced video.
+try { db.exec("ALTER TABLE clips ADD COLUMN origin TEXT NOT NULL DEFAULT ''"); } catch {}
+
 // Websites the bot learns from; their pages are stored in kb with source 'site:<id>'.
 try { db.exec("ALTER TABLE kb ADD COLUMN source TEXT NOT NULL DEFAULT ''"); } catch {}
 db.exec(`CREATE TABLE IF NOT EXISTS sites (

@@ -178,9 +178,11 @@
     const ctx = cv.getContext('2d');
     const v = document.createElement('video'); v.muted = true; v.loop = true; v.playsInline = true; v.autoplay = true; v.preload = 'auto'; v.setAttribute('playsinline', '');
     const sheet = new Image(); sheet.decoding = 'async'; sheet.src = L.sheet;
-    const byLevel = {}; L.tiles.forEach(([lv, x, y]) => { (byLevel[lv] = byLevel[lv] || []).push([x, y]); });
+    // tiles: [level, x, y, round?, wide?]; u: sheet pixels per unit (sharper mouths on HD videos)
+    const byLevel = {}; L.tiles.forEach(([lv, x, y, rd, wd]) => { (byLevel[lv] = byLevel[lv] || []).push([x, y, rd || 0, wd || 0]); });
     const levels = Object.keys(byLevel).map(Number).filter((n) => n > 0).sort((a, b) => a - b);
-    let W = 0, H = 0, fit = { s: 1, x: 0, y: 0 }, ready = false, mediaT = 0, cur = null, held = 0, seed = 7;
+    const u = L.u || 1;
+    let W = 0, H = 0, fit = { s: 1, x: 0, y: 0 }, ready = false, mediaT = 0, cur = null, held = 0, seed = 7, alpha = 0;
     const VW = 720, VH = 1280;
     function resize() {
       const dpr = Math.min(2, window.devicePixelRatio || 1), r = root.getBoundingClientRect();
@@ -194,30 +196,248 @@
     if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
     v.addEventListener('loadeddata', () => { ready = true; resize(); }, { once: true });
     v.src = src; v.play().catch(() => {});
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) v.play().catch(() => {}); });
+    /* Gestures while speaking (sheets built with tp): the talking video plays while the assistant speaks, so the real
+       hand gestures and head movement show, with the voice's mouths pasted on its moving face. It's lined up with the
+       listening video (same face position and size), cross-fades in when speech starts and back out a moment after it
+       ends, and loops over the part whose face was tracked. The mouth fades out on frames where the head turns away. */
+    const TP = Array.isArray(L.tp) && L.tp.length > 30 && L.tc && L.talking ? L.tp : null;
+    const CI = L.c || [L.x + L.w / 2, L.y + (L.lip ? L.lip[1] : 0.42) * L.h]; // mouth centre on the listening video
+    let tv = null, tvReady = false, tvT = 0, mixT = 0, hang = 0, alg = 1;
+    const span = TP ? TP.length / L.fps : 0;
+    if (TP) {
+      tv = document.createElement('video'); tv.muted = true; tv.playsInline = true; tv.preload = 'auto'; tv.setAttribute('playsinline', '');
+      const onT = (now, meta) => { tvT = meta.mediaTime; tv.requestVideoFrameCallback(onT); };
+      if (tv.requestVideoFrameCallback) tv.requestVideoFrameCallback(onT);
+      tv.addEventListener('loadeddata', () => { tvReady = true; }, { once: true });
+      tv.src = L.gesture || L.talking; // the gestures video (mouth closed) when there is one
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { v.play().catch(() => {}); if (tv && mixT > 0) tv.play().catch(() => {}); } });
     const ro = window.ResizeObserver ? new ResizeObserver(resize) : null; if (ro) ro.observe(root); else addEventListener('resize', resize);
-    // level: how open the mouth is right now, 0..1 (from the live voice)
-    function draw(level) {
-      if (!ready || !W) return;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(v, fit.x, fit.y, v.videoWidth * fit.s, v.videoHeight * fit.s);
-      // pick the mouth: closed below a whisper, else one of the real mouths for this loudness (a new one at most every 2 frames)
-      const want = level < 0.07 || !levels.length ? 0 : levels[Math.min(levels.length - 1, Math.floor(level * levels.length))];
-      held++;
-      // closedWhenSilent: a real closed mouth covers the listening loop too, so its own small mouth movements never show.
-      const rest = L.closedWhenSilent && byLevel[0];
-      if ((want !== (cur ? cur[0] : 0) || (!cur && rest)) && held >= 2) {
-        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-        cur = want ? [want, byLevel[want][seed % byLevel[want].length]] : rest ? [0, rest[0]] : null; held = 0;
+    // Pick one of this level's real mouths: a round one ("oo") when the sound is round, a wide one ("ee") when it is wide,
+    // else any (varied, never twice running).
+    function pick(lv, round, wide = 0) {
+      let list = byLevel[lv]; if (!list || !list.length) return null;
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      if (round > 0.4 && list.some((t) => t[2] > 0.4)) { const r = list.filter((t) => t[2] > 0.4); return r[seed % r.length]; }
+      if (wide > 0.5 && list.some((t) => t[3] > 0.4)) { const r = list.filter((t) => t[3] > 0.4); return r[seed % r.length]; }
+      if (round < 0.2 && wide < 0.3 && list.some((t) => t[2] < 0.4 && t[3] < 0.4)) list = list.filter((t) => t[2] < 0.4 && t[3] < 0.4); // a plain sound: not an "oo" or "ee" mouth
+      let t = list[seed % list.length];
+      if (cur && t === cur[1] && list.length > 1) t = list[(seed + 1) % list.length];
+      return t;
+    }
+    /* Blending the mouth into the face, every frame.
+       A mouth cut from the talking video was lit a little differently from the listening video playing now, and the
+       light on the face changes as the head moves. So each frame the skin around the mouth is compared, cell by cell
+       on a coarse grid, between the live listening frame and the mouth image, and the difference (only the soft,
+       large-scale part: light and shade, not detail) is added to the mouth image. Its skin then takes the live face's
+       lighting and the edge disappears, while the lips and teeth keep their own detail. The lips themselves are left
+       out of the comparison (an open mouth must not be "corrected" towards the closed one underneath). */
+    const TW = Math.ceil(L.w * u), TH = Math.ceil(L.h * u), GX = 14, GY = 10, SW = GX * 4, SH = GY * 4;
+    const LIP = L.lip || [0.5, 0.42, 0.3, 0.22];
+    // how much a point (fractions of the box) tells us about the skin: 0 on the lips, 1 well away from them
+    const skinAt = (fx, fy) => { const e = ((fx - LIP[0]) / LIP[2]) ** 2 + ((fy - LIP[1]) / LIP[3]) ** 2; return e < 1.2 ? 0 : e < 2.2 ? e - 1.2 : 1; };
+    let px = null, match = true; // the sheet's pixels; match: false if the browser won't let us read pixels
+    const lows = new Map();       // per tile: its large-scale colour per grid cell, and how much skin each cell had
+    const outC = document.createElement('canvas'); outC.width = TW; outC.height = TH;
+    const octx = outC.getContext('2d'), outImg = octx.createImageData(TW, TH);
+    const smp = document.createElement('canvas'); smp.width = SW; smp.height = SH;
+    const sctx = smp.getContext('2d', { willReadFrequently: true });
+    const D = new Float32Array(GX * GY * 3), live = new Float32Array(GX * GY * 4);
+    let sw = null, frameNo = 0, prev = null, mix = 1;
+    const readSheet = () => {
+      if (px || !sheet.naturalWidth) return;
+      try {
+        const c = document.createElement('canvas'); c.width = sheet.naturalWidth; c.height = sheet.naturalHeight;
+        const cx = c.getContext('2d', { willReadFrequently: true }); cx.drawImage(sheet, 0, 0);
+        px = cx.getImageData(0, 0, c.width, c.height);
+      } catch { match = false; }
+    };
+    if (sheet.complete) readSheet(); else sheet.addEventListener('load', readSheet);
+    function lowOf(t) {
+      const key = t[0] + ',' + t[1]; if (lows.has(key)) return lows.get(key);
+      const acc = new Float32Array(GX * GY * 4), d = px.data, PW = px.width;
+      for (let y = 0; y < TH; y++) for (let x = 0; x < TW; x++) {
+        const i = ((t[1] + y) * PW + t[0] + x) * 4, a = d[i + 3] / 255;
+        const w = a * a * skinAt((x + 0.5) / TW, (y + 0.5) / TH); if (w <= 0) continue;
+        const c = (Math.min(GY - 1, (y * GY / TH) | 0) * GX + Math.min(GX - 1, (x * GX / TW) | 0)) * 4;
+        acc[c] += d[i] * w; acc[c + 1] += d[i + 1] * w; acc[c + 2] += d[i + 2] * w; acc[c + 3] += w;
       }
-      if (cur && sheet.complete && sheet.naturalWidth) {
-        const t = v.requestVideoFrameCallback ? mediaT : v.currentTime;
-        const n = L.base.length, fi = ((Math.round(t * L.fps) % n) + n) % n, [bx, by] = L.base[fi];
-        const k = fit.s * (v.videoWidth / VW);
-        ctx.drawImage(sheet, cur[1][0], cur[1][1], L.w, L.h, fit.x + (L.x + bx) * k, fit.y + (L.y + by) * k, L.w * k, L.h * k);
+      lows.set(key, acc); return acc;
+    }
+    // weights for the live frame's sample grid: the same soft edge and lip hole as the mouth image
+    function sampleWeights(t) {
+      sw = new Float32Array(SW * SH); const d = px.data, PW = px.width;
+      for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+        const a = d[((t[1] + (((y + 0.5) * TH / SH) | 0)) * PW + t[0] + (((x + 0.5) * TW / SW) | 0)) * 4 + 3] / 255;
+        sw[y * SW + x] = a * a * skinAt((x + 0.5) / SW, (y + 0.5) / SH);
       }
     }
-    return { draw, destroy() { if (ro) ro.disconnect(); v.pause(); v.removeAttribute('src'); v.load(); } };
+    // The live listening frame's large-scale colour under the box, per grid cell.
+    function liveLow(sx, sy, sWv, sHv, from = v) {
+      sctx.clearRect(0, 0, SW, SH); sctx.drawImage(from, sx, sy, sWv, sHv, 0, 0, SW, SH);
+      const d = sctx.getImageData(0, 0, SW, SH).data; live.fill(0);
+      for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+        const w = sw[y * SW + x]; if (w <= 0) continue;
+        const i = (y * SW + x) * 4, c = (((y / 4) | 0) * GX + ((x / 4) | 0)) * 4;
+        live[c] += d[i] * w; live[c + 1] += d[i + 1] * w; live[c + 2] += d[i + 2] * w; live[c + 3] += w;
+      }
+    }
+    // D = live - mouth image, per cell; cells with too little skin (on the lips) are filled in smoothly from around them.
+    function solve(lowA, lowB, m) {
+      const ok = new Uint8Array(GX * GY); let gr = 0, gg = 0, gb = 0, gn = 0;
+      for (let c = 0; c < GX * GY; c++) {
+        const lw = live[c * 4 + 3], aw = lowA[c * 4 + 3], bw = lowB ? lowB[c * 4 + 3] : aw;
+        if (lw < 0.5 || aw < 0.5 || bw < 0.5) continue;
+        for (let k = 0; k < 3; k++) {
+          const tA = lowA[c * 4 + k] / aw, tB = lowB ? lowB[c * 4 + k] / bw : tA;
+          D[c * 3 + k] = live[c * 4 + k] / lw - (tB + (tA - tB) * m);
+        }
+        ok[c] = 1; gr += D[c * 3]; gg += D[c * 3 + 1]; gb += D[c * 3 + 2]; gn++;
+      }
+      if (!gn) { D.fill(0); return; }
+      for (let c = 0; c < GX * GY; c++) if (!ok[c]) { D[c * 3] = gr / gn; D[c * 3 + 1] = gg / gn; D[c * 3 + 2] = gb / gn; }
+      const T = new Float32Array(D.length);
+      for (let it = 0; it < 24; it++) { // fill the lip cells from their neighbours
+        for (let y = 0; y < GY; y++) for (let x = 0; x < GX; x++) {
+          const c = y * GX + x; if (ok[c] && it < 23) continue;
+          for (let k = 0; k < 3; k++) {
+            let s = 0, n = 0;
+            for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const X = x + dx, Y = y + dy; if (X >= 0 && Y >= 0 && X < GX && Y < GY) { s += D[(Y * GX + X) * 3 + k]; n++; } }
+            T[c * 3 + k] = it < 23 ? s / n : (D[c * 3 + k] * 2 + s) / (2 + n); // last pass: a light smoothing everywhere
+          }
+        }
+        for (let c = 0; c < GX * GY; c++) if (!ok[c] || it === 23) for (let k = 0; k < 3; k++) D[c * 3 + k] = Math.max(-70, Math.min(70, T[c * 3 + k]));
+      }
+    }
+    // The mouth image with the lighting difference added (smoothly interpolated across the grid), into outC.
+    function compose(tA, tB, m) {
+      const d = px.data, PW = px.width, o = outImg.data;
+      for (let y = 0; y < TH; y++) {
+        const gy = Math.max(0, Math.min(GY - 1.001, (y + 0.5) / TH * GY - 0.5)), y0 = gy | 0, fy = gy - y0;
+        for (let x = 0; x < TW; x++) {
+          const i = ((tA[1] + y) * PW + tA[0] + x) * 4, oi = (y * TW + x) * 4;
+          let r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3];
+          if (tB) { const j = ((tB[1] + y) * PW + tB[0] + x) * 4; r = d[j] + (r - d[j]) * m; g = d[j + 1] + (g - d[j + 1]) * m; b = d[j + 2] + (b - d[j + 2]) * m; a = d[j + 3] + (a - d[j + 3]) * m; }
+          if (a < 1) { o[oi + 3] = 0; continue; }
+          const gx = Math.max(0, Math.min(GX - 1.001, (x + 0.5) / TW * GX - 0.5)), x0 = gx | 0, fx = gx - x0;
+          const c00 = (y0 * GX + x0) * 3, c01 = c00 + 3, c10 = c00 + GX * 3, c11 = c10 + 3;
+          const w00 = (1 - fx) * (1 - fy), w01 = fx * (1 - fy), w10 = (1 - fx) * fy, w11 = fx * fy;
+          o[oi] = r + D[c00] * w00 + D[c01] * w01 + D[c10] * w10 + D[c11] * w11;
+          o[oi + 1] = g + D[c00 + 1] * w00 + D[c01 + 1] * w01 + D[c10 + 1] * w10 + D[c11 + 1] * w11;
+          o[oi + 2] = b + D[c00 + 2] * w00 + D[c01 + 2] * w01 + D[c10 + 2] * w10 + D[c11 + 2] * w11;
+          o[oi + 3] = a;
+        }
+      }
+      octx.putImageData(outImg, 0, 0);
+    }
+
+    /* Natural pace. Real lips don't follow every flicker of loudness: a mouth shape lasts about a syllable (~0.1 s),
+       one shape flows into the next, and the mouth only opens wide on stressed, loud sounds. So the voice level is
+       smoothed (opening a little faster than closing, like a jaw), a shape is held for at least HOLD_MS, it only moves
+       to another level when the voice has clearly left the current one, and shapes blend over BLEND_MS. */
+    const HOLD_MS = 110, BLEND_MS = 90, OPEN_S = 0.045, CLOSE_S = 0.085;
+    let lvl = 0, heldMs = 0, lastT = 0;
+    // level: how open the mouth is right now, 0..1 (from the live voice); talk: 0..1, eases in and out with speech;
+    // round: 0..1, how rounded the sound is (o, u, w); cue: { nod, think, gx } small head movements that go with speech;
+    // wide: 0..1, how wide the sound is (ee).
+    function draw(level, talk = level > 0 ? 1 : 0, round = 0, cue = null, wide = 0) {
+      if (!ready || !W) return;
+      const now = performance.now(), dt = lastT ? Math.min(0.1, (now - lastT) / 1000) : 1 / 60; lastT = now;
+      lvl += (level - lvl) * (1 - Math.exp(-dt / (level > lvl ? OPEN_S : CLOSE_S)));
+      // The whole picture moves a touch with the speech (a nod when a phrase starts, a tilt while thinking, a glance):
+      // the face takes part in talking instead of only the mouth. The mouth is drawn with the same movement.
+      // The talking video: in as soon as speech starts, out a moment after it ends (pauses between sentences keep it).
+      if (TP) {
+        hang = talk > 0.02 && tvReady ? 0.3 : Math.max(0, hang - dt);
+        const on = hang > 0 ? 1 : 0;
+        mixT += (on - mixT) * (1 - Math.exp(-dt / 0.07)); // quick: a slow cross-fade shows two faces at once
+        if (on && tv.paused) tv.play().catch(() => {});
+        if (!on && mixT < 0.01 && !tv.paused) { tv.pause(); if (tv.currentTime > span * 0.6) tv.currentTime = 0; } // start the next answer fresh
+        if (tv.currentTime >= span - 0.08) tv.currentTime = 0; // loop over the tracked part only
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      if (cue) { // the made-up head movements stand down while the real ones from the talking video show
+        const dpr = W / Math.max(1, root.clientWidth), cx = W / 2, cy = H * 0.45, cm = 1 - mixT;
+        ctx.translate(cx + cue.gx * 6 * dpr * cm, cy + (cue.nod * 5 - cue.think * 3) * dpr * cm);
+        ctx.rotate(((cue.think * 1.2 + cue.gx * 0.6) * cm * Math.PI) / 180);
+        ctx.scale(1.04, 1.04); ctx.translate(-cx, -cy);
+      }
+      ctx.globalAlpha = 1;
+      ctx.drawImage(v, fit.x, fit.y, v.videoWidth * fit.s, v.videoHeight * fit.s);
+      const k = fit.s * (v.videoWidth / VW), vu = v.videoWidth / VW; // screen px and video px per unit
+      const vuT = TP && tv.videoWidth ? tv.videoWidth / VW : 1;
+      // The listening head's movement now, interpolated between the tracked frames so the mouth glides with the face.
+      const it = v.requestVideoFrameCallback ? mediaT : v.currentTime;
+      const n = L.base.length, fr = it * L.fps, f0 = Math.floor(fr), fa = fr - f0;
+      const b0 = L.base[((f0 % n) + n) % n], b1 = L.base[(((f0 + 1) % n) + n) % n];
+      const bx = b0[0] + (b1[0] - b0[0]) * fa, by = b0[1] + (b1[1] - b0[1]) * fa;
+      // Where the mouth goes (listening-video units): its centre, size and tilt. The listening face unless the talking
+      // video shows.
+      let mx = CI[0] + bx, my = CI[1] + by, sc = 1, rot = 0, face = 1, p = null;
+      if (TP) alg += ((mixT > 0.9 && talk > 0.5 ? 0 : 1) - alg) * (1 - Math.exp(-dt / 0.25));
+      if (TP && mixT > 0.004 && tvReady) {
+        const tt = tv.requestVideoFrameCallback ? tvT : tv.currentTime, g = Math.max(0, Math.min(TP.length - 1.001, tt * L.fps)), g0 = g | 0, ga = g - g0;
+        p = TP[g0].map((x, j) => x + (TP[g0 + 1][j] - x) * ga);
+        // its face on screen: lined up so its typical face lands where the listening face is, at the same size
+        const s2 = L.tc[2], tx = CI[0] + (p[0] - L.tc[0]) / s2, ty = CI[1] + (p[1] - L.tc[1]) / s2, ts = p[2] / s2, tr = p[3];
+        // While the two cross-fade, the talking video is also moved so its face sits exactly on the listening face, at
+        // the same size and tilt (else both faces show at once, a double image). Once it shows on its own, that eases
+        // off and the head moves freely; when speech ends it lines up again before fading back.
+        const ex = tx + (mx - tx) * alg, ey = ty + (my - ty) * alg, es = Math.pow(ts, -alg), er = -tr * alg;
+        ctx.save();
+        ctx.translate(fit.x + ex * k, fit.y + ey * k); ctx.rotate(er); ctx.scale(es, es); ctx.translate(-(fit.x + tx * k), -(fit.y + ty * k));
+        const ks = k / (vuT * s2);
+        ctx.globalAlpha = Math.min(1, mixT);
+        ctx.drawImage(tv, fit.x + (CI[0] - L.tc[0] / s2) * k, fit.y + (CI[1] - L.tc[1] / s2) * k, tv.videoWidth * ks, tv.videoHeight * ks);
+        ctx.restore();
+        // the mouth sits on the talking face as drawn (moving to it from the listening face as it fades in)
+        const m = Math.min(1, mixT);
+        mx += (ex - mx) * m; my += (ey - my) * m; sc = 1 + (ts * es - 1) * m; rot = (tr + er) * m; face = 1 + (p[4] - 1) * m;
+      }
+      // pick the mouth: closed below a whisper, else one of the real mouths for this loudness. Wide-open mouths are kept
+      // for the loudest moments (curve), and a level change needs the voice to be well past the current level's edge.
+      const shaped = Math.pow(Math.max(0, Math.min(1, (lvl - 0.06) / 0.86)), 1.35);
+      const N = levels.length, curIdx = cur && cur[0] ? levels.indexOf(cur[0]) : -1;
+      let idx = lvl < 0.08 || !N ? -1 : Math.min(N - 1, Math.floor(shaped * N));
+      if (curIdx >= 0 && idx >= 0 && Math.abs(shaped * N - (curIdx + 0.5)) < 0.85) idx = curIdx; // hysteresis
+      const want = idx < 0 ? 0 : levels[idx];
+      heldMs += dt * 1000;
+      // closedWhenSilent: a real closed mouth covers the listening loop while speaking, so pauses never flick to the other face.
+      const rest = L.closedWhenSilent && byLevel[0];
+      if ((want !== (cur ? cur[0] : 0) || (!cur && rest)) && (heldMs >= HOLD_MS || !cur)) {
+        const t = want ? pick(want, round, wide) : rest ? pick(0, 0) : null;
+        if (t && cur && t !== cur[1]) { prev = cur[1]; mix = 0; } // blend from the last mouth
+        cur = t ? [want, t] : null; heldMs = 0;
+      }
+      mix = Math.min(1, mix + (dt * 1000) / BLEND_MS);
+      // Fade the pasted mouths in when speech starts and out once it ends, so the face never pops.
+      // (and keep a closed mouth on the talking video until it has faded out, so its own moving mouth never shows)
+      alpha += ((cur && (talk > 0.02 || mixT > 0.02) ? 1 : 0) - alpha) * (1 - Math.exp(-dt / 0.06));
+      if (cur && alpha > 0.01 && sheet.complete && sheet.naturalWidth) {
+        const ox = L.x - CI[0], oy = L.y - CI[1]; // the box's corner from the mouth centre
+        ctx.save();
+        ctx.translate(fit.x + mx * k, fit.y + my * k); if (rot) ctx.rotate(rot); if (sc !== 1) ctx.scale(sc, sc);
+        ctx.globalAlpha = Math.min(1, alpha) * face;
+        if (match && px) {
+          try {
+            const tB = mix < 1 && prev ? prev : null;
+            if (!sw) sampleWeights(cur[1]);
+            // the light changes slowly: measure it every other frame, and again whenever the mouth changes. It's measured
+            // on whichever video shows most right now.
+            if (frameNo++ % 2 === 0 || tB || mix < 1) {
+              if (p && mixT > 0.5) liveLow((p[0] + ox * p[2]) * vuT, (p[1] + oy * p[2]) * vuT, L.w * p[2] * vuT, L.h * p[2] * vuT, tv);
+              else liveLow((L.x + bx) * vu, (L.y + by) * vu, L.w * vu, L.h * vu);
+              solve(lowOf(cur[1]), tB && lowOf(tB), mix);
+            }
+            compose(cur[1], tB, mix);
+            ctx.drawImage(outC, 0, 0, TW, TH, ox * k, oy * k, L.w * k, L.h * k);
+          } catch { match = false; }
+        }
+        if (!match || !px) ctx.drawImage(sheet, cur[1][0], cur[1][1], L.w * u, L.h * u, ox * k, oy * k, L.w * k, L.h * k);
+        ctx.restore();
+      }
+    }
+    return { draw, destroy() { if (ro) ro.disconnect(); for (const x of tv ? [v, tv] : [v]) { x.pause(); x.removeAttribute('src'); x.load(); } } };
   }
 
   /* ---------- talking photo ---------- */
@@ -571,14 +791,30 @@
           parts.lids.style.opacity = bl > 0.5 ? 1 : 0; parts.lids.setAttribute('transform', '');
         }
         let target = SHAPES.rest, shape = 'rest';
+        // planned: the voice came with its loudness every 10 ms, so the mouth follows that timeline, a little ahead of
+        // the sound as real lips are (they form a sound just before it is heard), instead of reacting to it late.
+        const plan = speaking && al && Array.isArray(al.env) && al.env.length > 2 && !synth && !simTok;
+        const LEAD = plan ? 0.05 : 0;
         if (speaking && al) {
-          const ct = clock();
+          const ct = clock() + LEAD;
           while (idx < al.ends.length - 1 && al.ends[idx] < ct) idx++;
           if (al.starts[idx] <= ct + 0.02) { shape = shapeFor(al.chars[idx], al.chars[idx + 1]); target = SHAPES[shape]; }
         }
         let k = 0.45;
-        // Recorded voice: how far the mouth opens comes from the sound playing right now; the letters only pick its shape.
-        if (speaking && !synth && an) {
+        // Recorded voice: how far the mouth opens comes from the sound (planned, or playing right now); the letters only
+        // pick its shape.
+        if (plan) {
+          const p = Math.max(0, (clock() + LEAD) * 100), i = Math.min(al.env.length - 1, p | 0), j = Math.min(al.env.length - 1, i + 1);
+          const v = (al.env[i] + (al.env[j] - al.env[i]) * (p - i)) / 100;
+          const lv = Math.max(0, Math.min(1, (v - 0.1) / 0.75));
+          env = lv > env ? lerp(env, lv, 0.65) : lerp(env, lv, 0.35); heard = true;
+          if (heard) {
+            const base = shape === 'rest' || shape === 'M' ? SHAPES.D : target;
+            const scale = shape === 'M' ? 0.2 : shape === 'F' ? 0.45 : shape === 'E' ? 0.75 : 1;
+            target = env < 0.05 ? SHAPES.rest : { ...base, h: SHAPES.rest.h + (SHAPES.A.h - SHAPES.rest.h) * env * scale };
+            k = 0.6;
+          }
+        } else if (speaking && !synth && an) {
           const r = loudness(); if (r > 0.004) heard = true;
           peak = Math.max(peak * 0.997, r, 0.02);
           const lv = Math.max(0, Math.min(1, (r / peak - 0.12) / 0.7));
@@ -593,7 +829,7 @@
         cur = { w: lerp(cur.w, target.w, k), h: lerp(cur.h, target.h, k), teeth: lerp(cur.teeth, target.teeth, k), round: lerp(cur.round, target.round, k) };
         talkAmt = lerp(talkAmt, speaking ? 1 : 0, 0.05);
         const dt = Math.min(0.1, (now - lastNow) / 1000); lastNow = now;
-        const loud = speaking ? (an && heard && !synth ? env : cur.h / 22) : 0;
+        const loud = speaking ? ((plan || an) && heard && !synth ? env : cur.h / 22) : 0;
         if (loud < 0.08) quietFor += dt; else { if (quietFor > 0.22 && loud > 0.3) nod = 1; quietFor = 0; }
         nod *= Math.pow(0.04, dt); // fades in ~1 s
         think = lerp(think, thinking ? 1 : 0, 0.06);
@@ -602,7 +838,8 @@
         gx = lerp(gx, gxT, 0.04);
         var cue = { nod, think, gx };
         // Real-person video: the same signs of life move the whole frame a touch (nod, thoughtful tilt, glance).
-        if (mode === 'lips') lips.draw(speaking ? (an && heard && !synth ? env * (shape === 'M' ? 0.15 : 1) : Math.max(0, Math.min(1, cur.h / 22))) : 0); // m, b, p: lips meet
+        // m, b, p: the lips meet; f, v: nearly closed; o, u, w round them and ee widens them (the mouth picked to match)
+        if (mode === 'lips') lips.draw(speaking ? ((plan || an) && heard && !synth ? env * (shape === 'M' ? 0.15 : shape === 'F' ? 0.4 : 1) : Math.max(0, Math.min(1, cur.h / 22))) : 0, talkAmt, cur.round, reduce ? null : cue, Math.max(0, Math.min(1, (cur.w - SHAPES.D.w) / (SHAPES.E.w - SHAPES.D.w))));
         else if (mode === 'video') { const tr = reduce ? '' : `translate(${(gx * 7).toFixed(2)}px,${(nod * 6 - think * 3).toFixed(2)}px) rotate(${(think * 1.4 + gx * 0.7).toFixed(3)}deg) scale(1.05)`; idleV.style.transform = tr; talkV.style.transform = tr; }
         else if (mode === 'animated') renderMouth(parts.mouth, cur);
         else if (mode === 'orb') orb.draw(Math.max(0, Math.min(1, cur.h / 22 + (speaking ? 0 : think * (0.1 + 0.08 * Math.sin(t * 4))))), t, Math.max(talkAmt, think * 0.5), reduce);

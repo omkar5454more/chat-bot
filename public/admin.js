@@ -185,7 +185,7 @@
   }
 
   /* ---------- videos ---------- */
-  const ROLE_HELP = { answer: 'Answer: plays when it answers the question', intro: 'Intro: plays first when someone opens the chat', page: 'Page video: plays first on the website pages you list', fallback: "Fallback: plays when the bot doesn't know", idle: 'Idle loop: avatar listening (Video avatar mode)', talking: 'Talking loop: avatar speaking (Video avatar mode)' };
+  const ROLE_HELP = { answer: 'Answer: plays when it answers the question', intro: 'Intro: plays first when someone opens the chat', page: 'Page video: plays first on the website pages you list', fallback: "Fallback: plays when the bot doesn't know", idle: 'Idle loop: avatar listening (Video avatar mode)', talking: 'Talking loop: avatar speaking (Video avatar mode)', gesture: 'Gestures, mouth closed: plays while the avatar speaks (made on Kaggle)' };
   function videos() {
     const { clips, usage: u } = S.data, L = u.limits;
     main.innerHTML = `<h1>${esc(S.bot.name)}: videos</h1>
@@ -243,10 +243,17 @@
     const site = location.origin, local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
     box.innerHTML = `<ol style="margin:6px 0 0 18px;padding:0;line-height:1.6">
       <li>Face: ${r.face ? `<strong>${esc(r.face.title)}</strong> ✓` : '<span class="st-failed">none yet.</span> Upload a <em>Talking video</em> in Avatar &amp; voice (Real person). That person\'s face is used.'}</li>
-      <li><strong>${r.waiting}</strong> answer${r.waiting === 1 ? '' : 's'} waiting for a video. Write more as script-only clips here, or teach answers in the Inbox.</li>
+      <li><strong>${r.waiting}</strong> answer${r.waiting === 1 ? '' : 's'} waiting for a video${r.made ? `, <strong>${r.made}</strong> made so far` : ''}. Write more as script-only clips here, or teach answers in the Inbox.
+        ${r.jobs && r.jobs.length ? `<details style="margin-top:4px"><summary>See the queue</summary><ul style="margin:4px 0 0 16px;padding:0">${r.jobs.map((j) => `<li>${esc(j.title)}${j.popular ? ' <span class="tag ink">popular</span>' : j.type === 'taught' ? ' <span class="tag">taught</span>' : ''}</li>`).join('')}</ul></details>` : ''}</li>
+      <li><label class="chk" style="margin-top:4px!important;font-weight:400"><input type="checkbox" id="arOn" style="flex:none"${r.autoRender.on ? 'checked' : ''}> <span><strong>Popular questions get a video too.</strong> When <select id="arMin" style="width:auto;display:inline-block;padding:2px 6px">${[2, 3, 5, 10].map((n) => `<option value="${n}" ${r.autoRender.min === n ? 'selected' : ''}>${n}</option>`).join('')}</select> different visitors get the same confident answer (and nobody marks it “Not helpful”), it's kept as a written answer and added to this queue. From then on that question gets those exact words, and the video once it's made. Edit or delete them under Clips (tagged <em>popular</em>).</span></label></li>
       <li>Render key: <button type="button" class="btn ghost sm" id="rkBtn">${r.hasKey ? 'Make a new key' : 'Make a key'}</button>${r.hasKey ? ' <span class="hint">(a new key stops the old one)</span>' : ''}<div id="rkOut"></div></li>
       <li>In Kaggle: New Notebook → File → Import notebook → <code>tools/face-videos.ipynb</code>. Settings: Accelerator <em>GPU T4</em>, Internet <em>on</em>. Add-ons → Secrets: <code>RENDER_URL</code> = <code>${esc(site)}</code> and <code>RENDER_KEY</code> = the key. Then Run all.</li>
     </ol>${local ? '<p class="hint st-failed">This is the laptop copy: Kaggle can\'t reach it. Use the live site\'s admin for the key and RENDER_URL.</p>' : ''}`;
+    const saveAuto = async () => {
+      try { await api(B(), { method: 'PATCH', body: { settings: { autoRender: { on: $('#arOn').checked, min: +$('#arMin').value } } } }); toast('Saved'); faceVideos(); }
+      catch (e) { toast(e.message, true); }
+    };
+    $('#arOn').onchange = saveAuto; $('#arMin').onchange = saveAuto;
     $('#rkBtn').onclick = async () => {
       if (r.hasKey && !confirmKey()) return;
       try {
@@ -271,7 +278,7 @@
     return `<div class="clip" data-id="${c.id}">
       <div class="poster">${c.posterUrl ? `<img src="${esc(c.posterUrl)}" alt="">` : c.url ? 'Video' : 'Script'}</div>
       <div><h3>${esc(c.title)}</h3><div class="meta">${status}</div>
-        <div>${c.role !== 'answer' ? `<span class="tag red">${esc(c.role)}</span>` : ''}${c.role === 'page' ? (c.pages || '').split('\n').filter(Boolean).map((p) => `<span class="tag red">${esc(p)}</span>`).join('') : ''}${c.triggers.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+        <div>${c.role !== 'answer' ? `<span class="tag red">${esc(c.role)}</span>` : ''}${c.origin === 'popular' ? `<span class="tag ink">popular${c.video ? '' : ' · video coming'}</span>` : ''}${c.role === 'page' ? (c.pages || '').split('\n').filter(Boolean).map((p) => `<span class="tag red">${esc(p)}</span>`).join('') : ''}${c.triggers.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>
         <details><summary>Edit</summary>
           <label>Title</label><input class="f e-title" value="${esc(c.title)}">
           <label>Role</label><select class="f e-role">${Object.keys(ROLE_HELP).map((r) => `<option value="${r}" ${r === c.role ? 'selected' : ''}>${esc(ROLE_HELP[r])}</option>`).join('')}</select>
@@ -367,9 +374,15 @@
     const loop = (r) => clips.find((c) => c.role === r);
     const ready = (c) => c && c.status === 'ready' && c.url;
     const idle = ready(loop('idle')) ? loop('idle') : null, talking = ready(loop('talking')) ? loop('talking') : null;
+    const gesture = ready(loop('gesture')) ? loop('gesture') : null; // the talking video with the mouth closed (Kaggle)
     if (!S.voices) S.voices = await api('/voices').catch(() => ({ voices: [], local: [] }));
     const V = S.voices, eleven = S.me.voice, localV = (V.local || []).length > 0;
     const curMode = a.mode === 'video' && !(idle && talking) ? 'video' : a.mode || 'orb';
+    // the lip-sync sheet counts only if it was made from the presenter videos that are up now
+    const lipsOk = !!(idle && talking && a.videoLips && a.videoLips.sheet && a.videoLips.idle === idle.url && a.videoLips.talking === talking.url);
+    let lipsCfg = lipsOk ? { ...a.videoLips, sheet: '/media/' + a.videoLips.sheet } : null;
+    // answer videos the mouth shapes can be taken from instead (one made on Kaggle has the most natural mouth and teeth)
+    const mouthSrcs = clips.filter((c) => c.role === 'answer' && ready(c) && c.duration >= 8);
     const slot = (role, title, tip) => {
       const c = loop(role), st = !c ? 'Not uploaded yet' : c.status === 'ready' ? `Uploaded · ${Math.round(c.duration)} s` : c.status === 'failed' ? `Failed: ${esc(c.error || '')}` : 'Processing…';
       return `<div class="slot" data-role="${role}" data-cid="${c ? c.id : ''}"><div class="slotprev">${c && c.posterUrl ? `<img src="${esc(c.posterUrl)}" alt="">` : '<span>🎥</span>'}</div>
@@ -409,6 +422,16 @@
             <li>Use your own face, or someone who agreed to represent the company.</li></ul></details>
           <div class="list" id="slots" style="margin-top:10px">${slot('idle', '1. Listening video', 'Looking at the camera, not talking, small nods.')}${slot('talking', '2. Talking video', 'Looking at the camera, talking naturally.')}</div>
           ${idle && talking ? '' : '<p class="hint">Until both are uploaded, visitors see the voice orb.</p>'}
+          ${idle && talking ? `<div class="box" id="lipBox" style="margin-top:12px"><h2>Lip-sync <span class="tag ink">Free</span></h2>
+            <p class="hint">Makes the lips match every word: real mouth shapes are taken from your talking video and placed on your talking video, with its real gestures, in time with the voice. It runs here in your browser (about a minute) and works for every answer, instantly.</p>
+            <p class="meta" id="lipMsg">${lipsOk ? `On: ${a.videoLips.tiles.length} mouth shapes.${a.videoLips.tp ? ' Gestures from your talking video show while speaking.' : ' Build again to show the gestures from your talking video while speaking.'}` : a.videoLips ? 'Made from older videos. Build it again.' : 'Off: the talking video plays while the assistant speaks.'}</p>
+            ${mouthSrcs.length ? `<label style="margin:10px 0 4px">Mouth and teeth from
+              <select id="lipSrc"><option value="">Your talking video</option>${mouthSrcs.map((c) => `<option value="${esc(c.url)}"${a.videoLips && a.videoLips.mouths === c.url ? ' selected' : ''}>Answer video: ${esc(c.title)}</option>`).join('')}</select></label>
+              <p class="hint">An answer video made on Kaggle has the softest, most natural mouth and teeth. Your gestures still come from the talking video.</p>` : ''}
+            <p class="meta">Gestures while speaking: ${gesture ? `your talking video with the mouth closed (made on Kaggle)${a.videoLips && a.videoLips.gesture === gesture.url ? '.' : '. <b>Build again</b> to use it.'}` : 'your talking video. For a cleaner mouth, run the Kaggle notebook: it makes a version with the mouth closed, then build again.'}</p>
+            <div class="prog" id="lipProg" hidden><i></i></div>
+            <div class="row"><button type="button" class="btn sm" id="lipBuild">${lipsOk ? 'Build again' : 'Sync lips to the voice'}</button>${a.videoLips ? '<button type="button" class="btn ghost sm" id="lipOff">Turn off</button>' : ''}</div>
+          </div>` : ''}
         </div>
         <div id="vrmBox" ${curMode === '3d' ? '' : 'hidden'}>
           <details class="tips" ${a.vrm ? '' : 'open'}><summary>Realistic, professional avatar from a selfie (about 10 minutes)</summary><ul>
@@ -448,7 +471,7 @@
     const colors = () => Object.fromEntries(['skin', 'hair', 'shirt', 'bg'].map((k) => [k, $('#c-' + k).value]));
     const mode = () => $('input[name=mode]:checked').value;
     let photoUrl = a.photo ? '/media/' + a.photo : null, face = a.face || null, vrmUrl = a.vrm ? '/media/' + a.vrm : null;
-    const draw = () => { if (S.preview) S.preview.destroy(); $('#prev').innerHTML = ''; S.preview = window.Avatar.create($('#prev'), { mode: mode(), colors: colors(), accent: s.accent, photo: photoUrl, face, vrm: vrmUrl, idle: idle && { url: idle.url, poster: idle.posterUrl }, talking: talking && { url: talking.url, poster: talking.posterUrl }, simliToken: mode() === 'simli' ? '/api/b/' + encodeURIComponent(S.bot.key) + '/simli' : undefined }); };
+    const draw = () => { if (S.preview) S.preview.destroy(); $('#prev').innerHTML = ''; S.preview = window.Avatar.create($('#prev'), { mode: mode(), colors: colors(), accent: s.accent, photo: photoUrl, face, vrm: vrmUrl, idle: idle && { url: idle.url, poster: idle.posterUrl }, talking: talking && { url: talking.url, poster: talking.posterUrl }, videoLips: mode() === 'video' ? lipsCfg : null, simliToken: mode() === 'simli' ? '/api/b/' + encodeURIComponent(S.bot.key) + '/simli' : undefined }); };
     draw();
     $$('input[name=mode]').forEach((r) => (r.onchange = () => { $('#colorBox').hidden = mode() !== 'animated'; $('#photoBox').hidden = mode() !== 'photo'; $('#videoBox').hidden = mode() !== 'video'; $('#vrmBox').hidden = mode() !== '3d'; $('#simliBox').hidden = mode() !== 'simli'; $('#tavusBox').hidden = mode() !== 'tavus'; draw(); }));
     if (S.me.tavus) api('/tavus/faces').then((fs) => { const sel = $('#tavusFace'); if (!sel) return; sel.innerHTML = '<option value="">Evan (default)</option>' + fs.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join(''); sel.value = a.tavusFace || ''; }).catch(() => {});
@@ -464,6 +487,24 @@
         draw();
       });
     };
+    // lip-sync: build the mouth sheet here in the browser, then upload it
+    if ($('#lipBuild')) $('#lipBuild').onclick = async () => {
+      const btn = $('#lipBuild'), msg = $('#lipMsg'), prog = $('#lipProg');
+      btn.disabled = true; prog.hidden = false;
+      try {
+        const src = ($('#lipSrc') && $('#lipSrc').value) || '';
+        const { blob, meta, skipped } = await window.LipSheet.build(idle.url, talking.url, (m, f) => { msg.textContent = m; $('i', prog).style.width = Math.round(f * 100) + '%'; }, src || undefined, gesture ? gesture.url : undefined);
+        const fd = new FormData(); fd.append('sheet', blob, blob.type === 'image/webp' ? 'lips.webp' : 'lips.png'); fd.append('meta', JSON.stringify(meta));
+        const j = await api(`${B()}/avatar-lips`, { method: 'POST', form: fd });
+        a.videoLips = { ...meta, sheet: j.sheet.replace(/^\/media\//, '') };
+        lipsCfg = { ...meta, sheet: j.sheet };
+        toast('Lip-sync is on. Press Preview to hear it.');
+        if (mode() !== 'video') $('input[name=mode][value=video]').checked = true;
+        draw(); msg.textContent = `On: ${meta.tiles.length} mouth shapes. Gestures from your talking video show while speaking.${skipped ? ` ${skipped} skipped because their lighting didn't match the face.` : ''}`; btn.textContent = 'Build again';
+      } catch (e) { msg.textContent = (e && e.message) || 'Something went wrong.'; }
+      btn.disabled = false; prog.hidden = true;
+    };
+    if ($('#lipOff')) $('#lipOff').onclick = () => busy($('#lipOff'), async () => { await api(`${B()}/avatar-lips`, { method: 'DELETE' }); toast('Lip-sync off'); reload(); });
     // the two video slots
     $('#slots').onchange = (e) => {
       if (!e.target.classList.contains('slotfile')) return;
@@ -477,7 +518,7 @@
         S.tab = 'avatar'; reload();
       });
     };
-    if (clips.some((c) => (c.role === 'idle' || c.role === 'talking') && (c.status === 'queued' || c.status === 'processing'))) { clearTimeout(S.avT); S.avT = setTimeout(() => { if (S.tab === 'avatar') reload(); }, 3000); }
+    if (clips.some((c) => (c.role === 'idle' || c.role === 'talking' || c.role === 'gesture') && (c.status === 'queued' || c.status === 'processing'))) { clearTimeout(S.avT); S.avT = setTimeout(() => { if (S.tab === 'avatar') reload(); }, 3000); }
     const saveFace = async (f) => { face = f; await api(B(), { method: 'PATCH', body: { settings: { avatar: { face: f, ...(f ? { mode: 'photo' } : {}) } } } }); draw(); };
     const detect = async () => {
       $('#phMsg').textContent = 'Finding the face…';
