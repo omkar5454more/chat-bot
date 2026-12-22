@@ -24,10 +24,17 @@ function easer(apply) {
   };
 }
 const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
+// Quality: 'low' (phones), 'medium' (default), 'high' (soft shadows + ambient occlusion). ?avatarQuality=high or
+// localStorage.avatarQuality overrides. If frames get slow, it steps down by itself.
+function pickQuality(q) {
+  try { q = new URLSearchParams(location.search).get('avatarQuality') || localStorage.getItem('avatarQuality') || q; } catch {}
+  return ['low', 'medium', 'high'].includes(q) ? q : mobile ? 'low' : 'medium';
+}
 
-export async function mount(root, url, accent = '#e4002b') {
-  const renderer = new THREE.WebGLRenderer({ antialias: !mobile, alpha: true, powerPreference: 'low-power' });
-  renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
+export async function mount(root, url, accent = '#e4002b', quality) {
+  let Q = pickQuality(quality);
+  const renderer = new THREE.WebGLRenderer({ antialias: Q !== 'low', alpha: true, powerPreference: Q === 'high' ? 'high-performance' : 'low-power' });
+  renderer.setPixelRatio(Math.min(Q === 'low' ? 1 : Q === 'medium' ? 1.5 : 2, window.devicePixelRatio || 1));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block';
   root.appendChild(renderer.domElement);
@@ -43,12 +50,41 @@ export async function mount(root, url, accent = '#e4002b') {
   loader.register((p) => new VRMLoaderPlugin(p));
   const gltf = await loader.loadAsync(url);
   const vrm = gltf.userData.vrm;
-  const rig = vrm ? vrmRig(vrm, gltf, scene) : glbRig(gltf, scene, renderer);
+  const rig = vrm ? vrmRig(vrm, gltf, scene) : glbRig(gltf, scene, renderer, Q);
 
-  // Light: soft studio light; realistic avatars also get a room reflection for natural skin
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, vrm ? 1.4 : 0.6));
-  const key = new THREE.DirectionalLight(0xffffff, vrm ? 2.0 : 1.6); key.position.set(0.8, 1.6, 2.2); scene.add(key);
-  const rim = new THREE.DirectionalLight(new THREE.Color(accent), vrm ? 2.4 : 1.6); rim.position.set(-1.6, 1.8, -1.4); scene.add(rim);
+  // Light. Stylised (VRM): bright and even. Realistic (GLB): portrait lighting, warm key, cool soft fill, neutral rim
+  // with a touch of the brand colour; the room reflection (set in glbRig) does the rest.
+  let key;
+  if (vrm) {
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
+    key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(0.8, 1.6, 2.2); scene.add(key);
+    const rim = new THREE.DirectionalLight(new THREE.Color(accent), 2.4); rim.position.set(-1.6, 1.8, -1.4); scene.add(rim);
+  } else {
+    const hp0 = rig.headPos;
+    scene.add(new THREE.HemisphereLight(0xfff4ea, 0x3a3f4a, 0.35));
+    key = new THREE.DirectionalLight(0xfff1e2, 2.1); key.position.set(hp0.x - 0.9, hp0.y + 0.8, hp0.z + 1.6); key.target.position.copy(hp0); scene.add(key, key.target);
+    const fill = new THREE.DirectionalLight(0xdfe8ff, 0.55); fill.position.set(hp0.x + 1.3, hp0.y + 0.1, hp0.z + 1.2); fill.target.position.copy(hp0); scene.add(fill, fill.target);
+    const rim = new THREE.DirectionalLight(new THREE.Color(0xffffff).lerp(new THREE.Color(accent), 0.18), 1.5); rim.position.set(hp0.x + 0.6, hp0.y + 0.9, hp0.z - 1.4); rim.target.position.copy(hp0); scene.add(rim, rim.target);
+    if (Q === 'high') {
+      renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      key.castShadow = true; key.shadow.mapSize.set(1024, 1024); key.shadow.bias = -0.0004; key.shadow.normalBias = 0.01; key.shadow.radius = 4;
+      const c = key.shadow.camera; c.left = c.bottom = -0.35; c.right = c.top = 0.35; c.near = 0.1; c.far = 4;
+    }
+  }
+  // High quality: ambient occlusion (GTAO) for contact shadows in the eyes, mouth, hairline and collar.
+  let composer = null;
+  if (!vrm && Q === 'high') {
+    try {
+      const [{ EffectComposer }, { RenderPass }, { GTAOPass }, { OutputPass }] = await Promise.all([
+        import('three/addons/postprocessing/EffectComposer.js'), import('three/addons/postprocessing/RenderPass.js'),
+        import('three/addons/postprocessing/GTAOPass.js'), import('three/addons/postprocessing/OutputPass.js')]);
+      const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+      composer = new EffectComposer(renderer, rt);
+      composer.addPass(new RenderPass(scene, camera));
+      const ao = new GTAOPass(scene, camera, 1, 1); ao.updateGtaoMaterial({ radius: 0.06, distanceFallOff: 1, thickness: 1, scale: 1 }); ao.blendIntensity = 0.85; composer.addPass(ao);
+      composer.addPass(new OutputPass());
+    } catch (e) { console.warn('[avatar] ambient occlusion off:', e && e.message); composer = null; }
+  }
 
   // Frame head and shoulders
   const hp = rig.headPos;
@@ -56,6 +92,7 @@ export async function mount(root, url, accent = '#e4002b') {
   function frameCamera() {
     const r = root.getBoundingClientRect(), w = Math.max(1, r.width), h = Math.max(1, r.height);
     renderer.setSize(w, h, false);
+    if (composer) composer.setSize(w, h);
     camera.aspect = w / h;
     const viewH = rig.fit ? Math.max(rig.fit, rig.fit * 0.6 / camera.aspect) : Math.max(0.62, 0.42 / camera.aspect); // ~0.62 m of height on a tall screen, wider when wide
     camera.near = viewH / 50; camera.far = viewH * 40;
@@ -72,19 +109,30 @@ export async function mount(root, url, accent = '#e4002b') {
   addEventListener('pointermove', onPointer, { passive: true }); addEventListener('pointerdown', onPointer, { passive: true });
   const born = performance.now();
 
-  let last = performance.now(), alive = true;
+  let last = performance.now(), alive = true, slow = 0;
+  // Steps quality down if frames stay slow (>28 ms average for ~2 s): high -> medium (no AO/shadows) -> low (1x pixels)
+  function adapt(dtMs) {
+    slow = dtMs > 28 ? slow + 1 : Math.max(0, slow - 2);
+    if (slow < 120 || Q === 'low') return;
+    slow = 0;
+    if (Q === 'high') { Q = 'medium'; composer = null; renderer.shadowMap.enabled = false; key.castShadow = false; scene.traverse((o) => { if (o.material) [].concat(o.material).forEach((m) => (m.needsUpdate = true)); }); }
+    else { Q = 'low'; renderer.setPixelRatio(1); frameCamera(); }
+    console.info('[avatar] quality lowered to', Q);
+  }
   return {
+    get quality() { return Q; },
     // o: { open 0..1, wide 0..1, round 0..1, blink 0..1, t seconds, talk 0..1, still }
     draw(o) {
       if (!alive) return;
-      const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); last = now;
+      const now = performance.now(), rawMs = now - last, dt = Math.min(0.05, rawMs / 1000); last = now;
+      if (rawMs < 200) adapt(rawMs); // ignore gaps from a hidden tab
       lx += (px - lx) * 0.05; ly += (py - ly) * 0.05;
       // Greeting: one gentle nod when the character first appears.
       const g = (now - born) / 1000, greet = g > 0.4 && g < 1.6 ? Math.sin(((g - 0.4) / 1.2) * Math.PI) : 0;
       rig.pose({ ...o, nod: Math.max(o.nod || 0, greet), lookX: o.still ? 0 : lx, lookY: o.still ? 0 : ly }, dt);
-      renderer.render(scene, camera);
+      if (composer) composer.render(); else renderer.render(scene, camera);
     },
-    destroy() { alive = false; removeEventListener('pointermove', onPointer); removeEventListener('pointerdown', onPointer); ro.disconnect(); rig.dispose(); draco.dispose(); ktx2.dispose(); renderer.dispose(); renderer.domElement.remove(); },
+    destroy() { alive = false; removeEventListener('pointermove', onPointer); removeEventListener('pointerdown', onPointer); ro.disconnect(); rig.dispose(); if (composer) composer.dispose && composer.dispose(); draco.dispose(); ktx2.dispose(); renderer.dispose(); renderer.domElement.remove(); },
   };
 }
 
@@ -138,11 +186,82 @@ function vrmRig(vrm, gltf, scene) {
 }
 
 /* ---------- realistic GLB (Avaturn and similar) ---------- */
-function glbRig(gltf, scene, renderer) {
+// Fine skin pores as a tiling normal map, made here (no download): soft noise, turned into surface slopes.
+function poreNormalMap(size = 256) {
+  const n = new Float32Array(size * size), rnd = (() => { let s = 7; return () => ((s = (s * 16807) % 2147483647) / 2147483647); })();
+  for (let k = 0; k < 900; k++) { // little dimples
+    const cx = rnd() * size, cy = rnd() * size, r = 1 + rnd() * 1.8, d = 0.5 + rnd() * 0.5;
+    for (let y = -3; y <= 3; y++) for (let x = -3; x <= 3; x++) {
+      const px = ((Math.floor(cx) + x) % size + size) % size, py = ((Math.floor(cy) + y) % size + size) % size, q = (x * x + y * y) / (r * r);
+      if (q < 1) n[py * size + px] -= d * (1 - q);
+    }
+  }
+  for (let i = 0; i < n.length; i++) n[i] += (rnd() - 0.5) * 0.25; // fine grain
+  const data = new Uint8Array(size * size * 4), at = (x, y) => n[((y + size) % size) * size + ((x + size) % size)];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const dx = (at(x + 1, y) - at(x - 1, y)) * 0.9, dy = (at(x, y + 1) - at(x, y - 1)) * 0.9, l = Math.hypot(dx, dy, 1), i = (y * size + x) * 4;
+    data[i] = (-dx / l * 0.5 + 0.5) * 255; data[i + 1] = (-dy / l * 0.5 + 0.5) * 255; data[i + 2] = (1 / l * 0.5 + 0.5) * 255; data[i + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, size, size); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.needsUpdate = true;
+  return t;
+}
+
+// MakeHuman/MPFB exports (material names like "Presenter.body", "Presenter.long01"): give each part a real-world
+// material. Other GLBs (Avaturn etc.) keep their own materials.
+function upgradeMaterials(model, renderer, Q) {
+  const aniso = Math.min(Q === 'low' ? 2 : 8, renderer.capabilities.getMaxAnisotropy());
+  const pores = Q === 'low' ? null : poreNormalMap();
+  if (pores) pores.repeat.set(48, 48);
+  const kind = (n) => /eyebrow|eyelash/i.test(n) ? 'lash' : /(long|short|bob|ponytail|braid|afro)\d+|hair/i.test(n) ? 'hair'
+    : /high-poly|low-poly|\beyes?\b/i.test(n) ? 'eye' : /teeth|tongue/i.test(n) ? 'mouth' : /suit|cloth|shirt|dress|pants|skirt|shoes/i.test(n) ? 'cloth'
+    : /lips/i.test(n) ? 'lips' : /body|ears|nail|skin|head/i.test(n) ? 'skin' : null;
+  let changed = 0;
+  model.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const list = [].concat(o.material).map((m) => {
+      const k = kind(m.name || ''); if (!k) return m;
+      changed++;
+      for (const t of [m.map, m.normalMap]) if (t) t.anisotropy = aniso;
+      const base = { name: m.name, map: m.map, normalMap: m.normalMap, color: m.color, side: m.side };
+      let p;
+      if (k === 'skin' || k === 'lips') {
+        p = new THREE.MeshPhysicalMaterial({ ...base, roughness: k === 'lips' ? 0.38 : 0.52, specularIntensity: 0.45, specularColor: new THREE.Color(0xfff4ee),
+          sheen: 0.12, sheenRoughness: 0.6, sheenColor: new THREE.Color(0xd9a08c), clearcoat: k === 'lips' ? 0.25 : 0.04, clearcoatRoughness: 0.45 });
+        if (pores && !p.normalMap) { p.normalMap = pores; p.normalScale = new THREE.Vector2(0.18, 0.18); }
+        // Cheap subsurface look: light wraps a little past the shadow line and picks up a warm red tint there.
+        p.onBeforeCompile = (sh) => {
+          sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+            { float wrapLit = clamp(dot(normal, normalize(vec3(-0.45, 0.45, 0.75))) * 0.5 + 0.5, 0.0, 1.0);
+              reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.8, 0.35, 0.28) * 0.04 * wrapLit * (1.0 - wrapLit) * 4.0; }`);
+        };
+      } else if (k === 'eye') {
+        p = new THREE.MeshPhysicalMaterial({ ...base, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.03, specularIntensity: 0.6, transparent: m.transparent, alphaTest: m.alphaTest, depthWrite: m.depthWrite });
+      } else if (k === 'hair') {
+        p = new THREE.MeshPhysicalMaterial({ ...base, side: THREE.DoubleSide, alphaTest: 0.45, alphaToCoverage: Q !== 'low', transparent: false, roughness: 0.58,
+          anisotropy: 0.35, anisotropyRotation: Math.PI / 2, sheen: 0.15, sheenRoughness: 0.5, sheenColor: new THREE.Color(0x5a4034), specularIntensity: 0.3 });
+      } else if (k === 'lash') {
+        p = new THREE.MeshStandardMaterial({ ...base, side: THREE.DoubleSide, alphaTest: 0.3, alphaToCoverage: Q !== 'low', transparent: false, roughness: 0.6 });
+      } else if (k === 'cloth') {
+        p = new THREE.MeshPhysicalMaterial({ ...base, roughness: 0.82, sheen: 0.7, sheenRoughness: 0.7, sheenColor: new THREE.Color(0x8fa0c8), specularIntensity: 0.25 });
+      } else {
+        p = new THREE.MeshPhysicalMaterial({ ...base, roughness: 0.32, clearcoat: 0.4, clearcoatRoughness: 0.2 });
+      }
+      if (m.normalScale && p.normalMap === m.normalMap) p.normalScale = m.normalScale.clone();
+      m.dispose(); return p;
+    });
+    o.material = Array.isArray(o.material) ? list : list[0]; // a single material must stay single, or nothing is drawn
+    if (Q === 'high') { o.castShadow = true; o.receiveShadow = true; }
+  });
+  return changed;
+}
+
+function glbRig(gltf, scene, renderer, quality = 'medium') {
   const model = gltf.scene;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.0;
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.55;
+  const upgraded = upgradeMaterials(model, renderer, quality);
   model.traverse((o) => { o.frustumCulled = false; });
   scene.add(model);
   model.updateMatrixWorld(true);
@@ -186,10 +305,42 @@ function glbRig(gltf, scene, renderer) {
   const visemes = names.has('viseme_aa'), arkit = names.has('jawOpen');
   const blinkL = names.has('eyeBlinkLeft') ? 'eyeBlinkLeft' : names.has('eyeBlink_L') ? 'eyeBlink_L' : null;
   const blinkR = names.has('eyeBlinkRight') ? 'eyeBlinkRight' : names.has('eyeBlink_R') ? 'eyeBlink_R' : null;
+  const eyesMove = names.has('eyeLookInLeft'), brows = names.has('browInnerUp');
+
+  // Eyes: quick glances (saccades) every 0.5–2.5 s, small fixational jitter, and a bias toward the visitor's pointer.
+  let gazeX = 0, gazeY = 0, gx = 0, gy = 0, nextGlance = 0, emph = 0, emphAt = 0, wasTalk = 0;
+  const lookShapes = (x, y) => {
+    // x > 0: eyes turn to the character's left (viewer's right); y > 0: up
+    set('eyeLookOutLeft', Math.max(0, x)); set('eyeLookInRight', Math.max(0, x));
+    set('eyeLookInLeft', Math.max(0, -x)); set('eyeLookOutRight', Math.max(0, -x));
+    set('eyeLookUpLeft', Math.max(0, y)); set('eyeLookUpRight', Math.max(0, y));
+    set('eyeLookDownLeft', Math.max(0, -y)); set('eyeLookDownRight', Math.max(0, -y));
+  };
 
   return {
-    headPos, fit,
-    pose(o) {
+    headPos, fit, upgraded,
+    pose(o, dt = 0.016) {
+      const t = o.t || 0;
+      if (eyesMove && !o.still) {
+        if (t > nextGlance) {
+          const talking = o.talk > 0.5;
+          gazeX = (Math.random() - 0.5) * (talking ? 0.5 : 0.35); gazeY = (Math.random() - 0.5) * 0.25;
+          if (Math.random() < 0.45) { gazeX *= 0.2; gazeY *= 0.2; } // often come back to the visitor
+          nextGlance = t + 0.5 + Math.random() * 2;
+        }
+        const tx = gazeX + (o.lookX || 0) * 0.35 + Math.sin(t * 13.1) * 0.012, ty = gazeY - (o.lookY || 0) * 0.25 + Math.sin(t * 11.7) * 0.01;
+        const k = Math.min(1, dt * 22); gx += (tx - gx) * k; gy += (ty - gy) * k; // saccades are fast
+        lookShapes(gx, gy - o.blink * 0.15);
+      }
+      if (brows) {
+        // Eyebrows lift a little on emphasis: at the start of a phrase and now and then while talking.
+        if (o.talk > 0.5 && (wasTalk <= 0.5 || (t > emphAt && Math.random() < dt * 0.6))) { emph = 1; emphAt = t + 1.2; }
+        wasTalk = o.talk; emph = Math.max(0, emph - dt * 1.6);
+        const e = Math.sin(Math.min(1, emph) * Math.PI / 2);
+        set('browInnerUp', 0.06 + e * 0.35 + (o.think || 0) * 0.25);
+        set('browOuterUpLeft', e * 0.22); set('browOuterUpRight', e * 0.18);
+        o = { ...o, nod: Math.max(o.nod || 0, e * 0.5) }; // a small nod with the emphasis
+      }
       const open = Math.min(1, o.open * 1.1);
       if (visemes) {
         set('viseme_aa', open * (1 - o.round) * (1 - o.wide * 0.5) * 0.9);

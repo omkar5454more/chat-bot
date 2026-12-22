@@ -272,10 +272,28 @@
   /* ---------- chat ---------- */
   const msgs = $('#msgs');
   const scroll = () => { msgs.scrollTop = msgs.scrollHeight; };
+  // Web addresses and emails in the assistant's replies become links that open that exact page in a new tab.
+  // The assistant writes pages short ("markiverse.com/services/demand"), so https:// is added.
+  const LINK = /(https?:\/\/[^\s<>"']+|\b(?:www\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:com|in|co|io|ai|app|net|org|tech|dev|sg|es|uk|us|info|biz|xyz)\b(?:\/[^\s<>"']*)?|\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b)/gi;
+  function linkify(text) {
+    const out = []; let at = 0; const s = String(text == null ? '' : text);
+    for (const m of s.matchAll(LINK)) {
+      let t = m[0]; const trail = /[.,;:!?)\]'"…।]+$/.exec(t); if (trail) t = t.slice(0, -trail[0].length);
+      if (!t) continue;
+      if (m.index > at) out.push(document.createTextNode(s.slice(at, m.index)));
+      const a = el('a', 'lnk', t);
+      if (/@/.test(t) && !/^https?:/i.test(t) && !t.includes('/')) a.href = 'mailto:' + t;
+      else { a.href = /^https?:/i.test(t) ? t : 'https://' + t; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+      if (!/^(https?:|mailto:)/i.test(a.href)) { out.push(document.createTextNode(t)); } else out.push(a);
+      at = m.index + t.length;
+    }
+    if (at < s.length) out.push(document.createTextNode(s.slice(at)));
+    return out;
+  }
   function bubble(kind, text, o = {}) {
     const d = el('div', 'm ' + kind);
     if (o.tag) d.append(el('span', 'tag', o.tag));
-    d.append(document.createTextNode(text));
+    if (kind === 'b') d.append(...linkify(text)); else d.append(document.createTextNode(text));
     msgs.append(d); scroll(); return d;
   }
   function typing() { const d = el('div', 'm b typing'); d.innerHTML = '<i></i><i></i><i></i>'; d.setAttribute('aria-label', 'Thinking'); msgs.append(d); scroll(); return d; }

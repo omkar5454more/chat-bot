@@ -7,7 +7,7 @@
 
   function toast(t, bad) { const e = $('#toast'); e.textContent = t; e.className = 'toast' + (bad ? ' bad' : ''); e.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (e.hidden = true), 3600); }
   async function api(path, opts = {}) {
-    const o = { method: opts.method || (opts.body ? 'POST' : 'GET'), headers: {} };
+    const o = { method: opts.method || (opts.body || opts.form ? 'POST' : 'GET'), headers: {} };
     if (opts.form) o.body = opts.form; else if (opts.body) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(opts.body); }
     const r = await fetch('/api/admin' + path, o);
     const j = await r.json().catch(() => ({}));
@@ -45,6 +45,12 @@
     install: '<path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 4l-4 16"/>',
     usage: '<path d="M3 20h18M6 16v-5M11 16V7M16 16v-8M21 16V4"/>',
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/>',
+    brain: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    lang: '<path d="M4 5h9M8.5 3v2M6 5c0 4 3 7 6 8M11 5c-1 4-4 7-7 8M13 21l4-10 4 10M14.5 17h5"/>',
+    page: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+    spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
     rate: '<path d="M3 17 9 11l4 4 8-8M15 7h6v6"/>', play: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>', ok: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
   };
   const icon = (k) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[k] || ''}</svg>`;
@@ -83,7 +89,7 @@
   /* ---------------- home ---------------- */
   function renderHome() {
     $('#tabs').hidden = true; $('#botPick').value = '';
-    const warn = [!S.me.claude && 'AI is off: set GEMINI_API_KEY (free, from aistudio.google.com) or ANTHROPIC_API_KEY in .env so the bot can understand questions. Until then it only matches exact questions and keywords.', !S.me.voice && !S.me.localVoice && 'Using the free browser voice and mic. For a natural voice, your cloned voice and automatic video transcripts, set ELEVENLABS_API_KEY.'].filter(Boolean);
+    const warn = [!S.me.claude && 'AI answers are not switched on yet, so the bot only matches exact questions and keywords.', !S.me.voice && !S.me.localVoice && 'Using the browser\'s own voice and mic.'].filter(Boolean);
     main.innerHTML = `<h1>Your bots</h1><p class="lede">Each bot has its own videos, knowledge, avatar, limits and embed code. Make one per website or client.</p>
       ${warn.map((w) => `<p class="box">${esc(w)}</p>`).join('')}
       <div class="botcards" style="margin-top:18px">${S.bots.map((b) => {
@@ -151,10 +157,34 @@
       [!!(S.bot.settings.email || S.bot.settings.phone || S.bot.settings.bookingUrl), 'Add contact & booking', 'So visitors can book a call or WhatsApp you', 'settings'],
       [s.n > 0, 'Put it on your website', 'Paste one line of code', 'install'],
     ];
-    main.innerHTML = `<div class="head"><div><h1>${esc(S.bot.settings.company || S.bot.name)}</h1><p class="lede">Last 30 days on your website assistant.</p></div><a class="btn" href="/b/${esc(S.bot.key)}" target="_blank" rel="noopener">Try it ↗</a></div>
-      <div class="kpis">${[[s.sessions || 0, 'Conversations', 'chat'], [s.leads || 0, 'Leads captured', 'leads'], [s.sessions ? ((s.leads / s.sessions) * 100).toFixed(1) + '%' : '–', 'Chat → lead rate', 'rate'], [s.tours || 0, 'Page tours watched', 'play'], [s.n ? Math.round((s.sure / s.n) * 100) + '%' : '–', 'Answered confidently', 'ok'], [s.ms ? (s.ms / 1000).toFixed(1) + ' s' : '–', 'Avg. reply time', 'clock']].map(([b, t, ic], i) => `<div class="kpi${i === 1 ? ' hero' : ''}"><span class="ki">${icon(ic)}</span><b>${esc(b)}</b><span>${t}</span></div>`).join('')}</div>
-      <div class="box"><div class="row" style="margin:0;justify-content:space-between"><h2>Conversations per day</h2><span class="meta"><i class="lg c"></i> chats <i class="lg l"></i> days with leads</span></div>
+    const FACE = { simli: 'Live lip-sync face · Simli', tavus: 'Live face · Tavus', video: 'Real-person video', '3d': '3D character', photo: 'Talking photo', orb: 'Voice orb', animated: 'Illustrated presenter' };
+    const mode = a.mode || 'orb', live = mode === 'simli' || mode === 'tavus';
+    const voiceName = S.me.voice ? 'Natural voice' : S.me.localVoice ? 'Natural voice' : 'Browser voice';
+    const aiName = S.me.claude ? String(S.me.model || S.me.ai).split(/\s*(?:→|,)\s*/)[0].replace(/-/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()) : 'AI off';
+    const peak = days.reduce((p, d) => (d.chats > p.chats ? d : p), days[0]);
+    // the things that make this assistant different, each with its live status on this bot
+    const powers = [
+      ['spark', 'Real face, real lip-sync', ({ simli: 'Simli live', tavus: 'Tavus live', video: 'Real video', '3d': '3D', photo: 'Photo', orb: 'Orb', animated: 'Drawn' })[mode] || mode, live || mode === 'video' || mode === '3d', 'Lips follow every word. Recorded video answers play whenever one fits.'],
+      ['brain', 'Answers from your knowledge', aiName, !!S.me.claude, 'Two AI models race and the first answer wins (1–2 s). Company facts come only from your knowledge.'],
+      ['mic', 'Speaks and listens', S.me.voice || S.me.localVoice ? 'Natural voice' : 'Browser voice', true, 'Spoken sentence by sentence while the rest is made. Visitors can just talk to it.'],
+      ['lang', 'English, Hinglish, हिन्दी', 'Auto-detected', true, 'Replies in the visitor\'s own language, with an Indian voice for Hindi.'],
+      ['globe', 'Learns your website', kb ? `${kb} sources` : 'Not taught yet', kb > 0, 'Reads up to 40 pages, writes a company profile, and stays up to date.'],
+      ['page', 'Knows the page you\'re on', `${s.tours || 0} page tours`, true, 'Plays a short spoken tour of the page with 3 key points on screen.'],
+      ['learning', 'Gets smarter every day', s.unanswered ? `${s.unanswered} to teach` : 'Inbox clear', true, 'Unsure answers land in an inbox. Teach once, used forever.'],
+      ['leads', 'Turns chats into leads', `${s.leads || 0} captured`, true, 'Offers a short form when someone asks for a quote or a call.'],
+    ];
+    main.innerHTML = `<section class="hero">
+        <div class="hero-txt"><span class="eyebrow"><i class="pulse"></i> Live on your website</span>
+          <h1>${esc(S.bot.settings.company || S.bot.name)}</h1>
+          <p>Your AI video assistant. Here's how it did over the last 30 days.</p>
+          <div class="chips"><span>${icon('spark')}${esc(FACE[mode] || mode)}</span><span>${icon('brain')}${esc(aiName)}</span><span>${icon('mic')}${esc(voiceName)}</span></div></div>
+        <div class="hero-act"><a class="btn red" href="/b/${esc(S.bot.key)}" target="_blank" rel="noopener">${icon('play')} Try it live</a><a class="btn glass" href="#bot-${S.bot.id}-install">${icon('install')} Embed code</a></div>
+      </section>
+      <div class="kpis">${[[s.sessions || 0, 'Conversations', 'chat'], [s.leads || 0, 'Leads captured', 'leads'], [s.sessions ? ((s.leads / s.sessions) * 100).toFixed(1) + '%' : '–', 'Chat → lead rate', 'rate'], [s.tours || 0, 'Page tours watched', 'play'], [s.n ? Math.round((s.sure / s.n) * 100) + '%' : '–', 'Answered confidently', 'ok'], [s.ms ? (s.ms / 1000).toFixed(1) + ' s' : '–', 'Avg. reply time', 'clock']].map(([b, t, ic], i) => `<div class="kpi${i === 0 ? ' hero' : ''}" style="--i:${i}"><span class="ki">${icon(ic)}</span><b>${esc(b)}</b><span>${t}</span></div>`).join('')}</div>
+      <div class="box"><div class="row" style="margin:0;justify-content:space-between"><div><h2 style="margin:0">Conversations per day</h2><span class="meta">Last 30 days${peak.chats ? ` · busiest ${esc(new Date(peak.k).toLocaleDateString([], { day: 'numeric', month: 'short' }))} (${peak.chats})` : ''}</span></div><span class="meta"><i class="lg c"></i> chats <i class="lg l"></i> days with leads</span></div>
         ${areaChart(days, max)}</div>
+      <div class="box powers-box"><div class="row" style="margin:0 0 14px;justify-content:space-between"><div><h2 style="margin:0">What powers this assistant</h2><span class="meta">Live status of each feature on this bot</span></div></div>
+        <div class="powers">${powers.map(([ic, t, st, on, d], i) => `<div class="power" style="--i:${i}"><div class="power-top"><span class="ki">${icon(ic)}</span><span class="pill ${on ? 'on' : ''}">${esc(st)}</span></div><b>${t}</b><p>${esc(d)}</p></div>`).join('')}</div></div>
       <div class="cols even" style="margin-top:16px">
         <div class="box"><h2>Newest leads</h2>${d.recentLeads.length ? `<div class="list">${d.recentLeads.map((l) => `<div class="leadrow"><b>${esc(l.name)}</b><span class="meta">${esc([l.email, l.phone].filter(Boolean).join(' · '))}</span><span class="meta">${esc(l.need || '').slice(0, 120)}</span><span class="meta">${esc(when(l.created_at))}${l.page ? ' · ' + esc(l.page) : ''}</span></div>`).join('')}</div><div class="row"><a class="btn ghost sm" href="#bot-${S.bot.id}-leads">All leads</a></div>` : '<p class="meta">No leads yet. When visitors ask for a quote or a call, the assistant offers a short form and they land here.</p>'}</div>
         <div class="box"><h2>Getting set up</h2><div class="list">${checklist.map(([ok, t, h, tab]) => `<a class="check ${ok ? 'ok' : ''}" href="#bot-${S.bot.id}-${tab}"><span class="tick">${ok ? '✓' : ''}</span><span><b>${t}</b><br><span class="meta">${esc(h)}</span></span></a>`).join('')}</div>
@@ -204,7 +234,7 @@
           <div class="prog" id="upProg" hidden><i></i></div>
           <div class="row"><button class="btn red" id="upBtn">Upload</button><span class="hint" id="upMsg"></span></div>
         </form>
-        <div class="box" id="faceBox">
+        <div class="box" id="faceBox" hidden>
           <h2>Face videos (free)</h2>
           <p class="hint">Turns written answers (script-only clips and taught answers) into videos of your presenter saying them, with real lip-sync. They're made on a free Kaggle GPU that you start when you like, then play instantly for those questions.</p>
           <div id="faceInfo" class="hint">Loading…</div>
@@ -242,8 +272,8 @@
     let r; try { r = await api(`${B()}/render`); } catch (e) { box.textContent = e.message; return; }
     const site = location.origin, local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
     box.innerHTML = `<ol style="margin:6px 0 0 18px;padding:0;line-height:1.6">
-      <li>Face: ${r.face ? `<strong>${esc(r.face.title)}</strong> ✓` : '<span class="st-failed">none yet.</span> Upload a <em>Talking video</em> in Avatar &amp; voice (Real person). That person\'s face is used.'}</li>
-      <li><strong>${r.waiting}</strong> answer${r.waiting === 1 ? '' : 's'} waiting for a video${r.made ? `, <strong>${r.made}</strong> made so far` : ''}. Write more as script-only clips here, or teach answers in the Inbox.
+      <li>Face: ${r.face ? `<strong>${esc(r.face.title)}</strong> ✓` : r.photo ? `<img src="${esc(r.photo)}" alt="" style="width:34px;height:34px;object-fit:cover;border-radius:6px;vertical-align:middle"> your avatar photo. The next notebook run turns it into a presenter video (blinks, small head movements, mouth closed), then makes the answers.` : '<span class="st-failed">none yet.</span> Upload a front-facing <em>photo</em> (Avatar &amp; voice → Photo) or a <em>Talking video</em> (Real person). That face is used.'}</li>
+      <li><strong>${r.waiting}</strong> answer${r.waiting === 1 ? '' : 's'} waiting for a video${r.made ? `, <strong>${r.made}</strong> made so far` : ''}. Write more as script-only clips here, or teach answers in the Inbox (Learning). Until an answer has its video, the presenter listens and blinks while the voice plays, with captions.
         ${r.jobs && r.jobs.length ? `<details style="margin-top:4px"><summary>See the queue</summary><ul style="margin:4px 0 0 16px;padding:0">${r.jobs.map((j) => `<li>${esc(j.title)}${j.popular ? ' <span class="tag ink">popular</span>' : j.type === 'taught' ? ' <span class="tag">taught</span>' : ''}</li>`).join('')}</ul></details>` : ''}</li>
       <li><label class="chk" style="margin-top:4px!important;font-weight:400"><input type="checkbox" id="arOn" style="flex:none"${r.autoRender.on ? 'checked' : ''}> <span><strong>Popular questions get a video too.</strong> When <select id="arMin" style="width:auto;display:inline-block;padding:2px 6px">${[2, 3, 5, 10].map((n) => `<option value="${n}" ${r.autoRender.min === n ? 'selected' : ''}>${n}</option>`).join('')}</select> different visitors get the same confident answer (and nobody marks it “Not helpful”), it's kept as a written answer and added to this queue. From then on that question gets those exact words, and the video once it's made. Edit or delete them under Clips (tagged <em>popular</em>).</span></label></li>
       <li>Render key: <button type="button" class="btn ghost sm" id="rkBtn">${r.hasKey ? 'Make a new key' : 'Make a key'}</button>${r.hasKey ? ' <span class="hint">(a new key stops the old one)</span>' : ''}<div id="rkOut"></div></li>
@@ -392,8 +422,8 @@
     main.innerHTML = `<h1>Avatar & voice</h1><p class="lede">How your assistant looks and sounds when it answers. Recorded answer videos still play whenever they fit a question.</p>
       <div class="cols"><div>
         <div class="box"><h2>Look</h2><div class="radio">
-          <label><input type="radio" name="mode" value="simli" ${curMode === 'simli' ? 'checked' : ''}><span><strong>Live lip-sync (Simli)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face whose lips match every word, streamed by Simli (paid per minute after Simli's free minutes). Needs SIMLI_API_KEY in .env and the natural voice on.${S.me.simli ? '' : ' <b>No Simli key is set yet, so visitors see the presenter videos or the orb.</b>'}</span></span></label>
-          <label><input type="radio" name="mode" value="tavus" ${curMode === 'tavus' ? 'checked' : ''}><span><strong>Live face (Tavus)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face that speaks each answer in its own voice with matching lips, streamed by Tavus (free plan: about 20 minutes a month, 5 minutes per visitor, one visitor at a time). Needs TAVUS_API_KEY in .env.${S.me.tavus ? '' : ' <b>No Tavus key found.</b>'}</span></span></label>
+          <label><input type="radio" name="mode" value="simli" ${curMode === 'simli' ? 'checked' : ''}><span><strong>Live lip-sync (Simli)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face whose lips match every word, streamed live.${S.me.simli ? '' : ' <b>Not available yet.</b>'}</span></span></label>
+          <label><input type="radio" name="mode" value="tavus" ${curMode === 'tavus' ? 'checked' : ''}><span><strong>Live face (Tavus)</strong> <span class="tag red">Real lip-sync</span><br><span class="hint">A live, realistic face that speaks each answer in its own voice with matching lips, streamed live.${S.me.tavus ? '' : ' <b>Not available yet.</b>'}</span></span></label>
           <label><input type="radio" name="mode" value="video" ${curMode === 'video' ? 'checked' : ''}><span><strong>Real person (video)</strong> <span class="tag red">Most realistic</span><br><span class="hint">Two short phone videos of someone on your team. The assistant shows the listening video while idle and the talking video while it speaks.</span></span></label>
           <label><input type="radio" name="mode" value="3d" ${curMode === '3d' ? 'checked' : ''}><span><strong>3D character</strong> <span class="tag ink">Lip-sync</span><br><span class="hint">A 3D presenter whose lips move with every answer, plus blinking and head movement. Make a realistic one from a selfie (Avaturn) or a stylised one (VRoid Studio).</span></span></label>
           <label><input type="radio" name="mode" value="orb" ${curMode === 'orb' ? 'checked' : ''}><span><strong>Voice orb</strong><br><span class="hint">A glowing orb in your brand colour that pulses with the voice. Clean and modern, nothing to set up.</span></span></label>
@@ -403,14 +433,14 @@
         <label class="check"><input type="checkbox" id="fullVideo" ${s.fullVideo ? 'checked' : ''}> <span><strong>Video only</strong> on the assistant's own page: just the presenter, no chat beside it. The chat opens when the visitor taps Type a question.</span></label>
         <label class="check"><input type="checkbox" id="subtitles" ${s.subtitles !== false ? 'checked' : ''}> <span><strong>Subtitles</strong>: show the words on the video while the presenter speaks.</span></label>
         <div id="simliBox" ${curMode === 'simli' ? '' : 'hidden'}>
-          <label for="simliFace">Simli face ID</label>
-          <input id="simliFace" value="${esc(a.simliFace || '')}" placeholder="Empty: Simli's stock face, or SIMLI_FACE_ID from .env" maxlength="64">
-          <p class="hint">Create your presenter's face at app.simli.com (a paid Simli plan, ready in about 4 hours), then paste its face ID here. Each visitor's live session is capped at 10 minutes and ends after 90 seconds of silence.</p>
+          <label for="simliFace">Face ID</label>
+          <input id="simliFace" value="${esc(a.simliFace || '')}" placeholder="Leave empty for the default face" maxlength="64">
+          <p class="hint">Each visitor's live session lasts up to 10 minutes and ends after 90 seconds of silence.</p>
         </div>
         <div id="tavusBox" ${curMode === 'tavus' ? '' : 'hidden'}>
-          <label for="tavusFace">Tavus face</label>
+          <label for="tavusFace">Face</label>
           <select id="tavusFace"><option value="">Evan (default)</option></select>
-          <p class="hint">The preview here shows the orb, so it doesn't use Tavus minutes; open the chat to see the live face. Each visitor's conversation is capped at 5 minutes.</p>
+          <p class="hint">The preview here shows the orb; open the chat to see the live face. Each visitor's conversation lasts up to 5 minutes.</p>
         </div>
         <div id="videoBox" ${curMode === 'video' ? '' : 'hidden'}>
           <details class="tips" ${idle && talking ? '' : 'open'}><summary>How to record (2 minutes, any phone)</summary><ul>
@@ -457,11 +487,11 @@
         </div>
         <div class="box"><h2>Voice</h2>
           <label class="chk" style="margin-top:0!important"><input type="checkbox" id="voiceOn" ${s.voiceOn ? 'checked' : ''}><span>Speak answers out loud</span></label>
-          ${eleven ? `<label for="voiceId">ElevenLabs voice</label><select class="f" id="voiceId"><option value="">Default voice</option>${a.voiceId ? `<option value="${esc(a.voiceId)}" selected>Current: ${esc(a.voiceId)}</option>` : ''}${V.voices.filter((v) => v.id !== a.voiceId).map((v) => `<option value="${esc(v.id)}">${esc(v.name)}${v.category === 'cloned' ? ' (cloned)' : ''}</option>`).join('')}</select>
+          ${eleven ? `<label for="voiceId">Voice</label><select class="f" id="voiceId"><option value="">Default voice</option>${a.voiceId ? `<option value="${esc(a.voiceId)}" selected>Current: ${esc(a.voiceId)}</option>` : ''}${V.voices.filter((v) => v.id !== a.voiceId).map((v) => `<option value="${esc(v.id)}">${esc(v.name)}${v.category === 'cloned' ? ' (cloned)' : ''}</option>`).join('')}</select>
             <div class="row"><button type="button" class="btn ghost sm" id="clone">Clone my voice from my videos</button></div><p class="hint">Only clone your own voice, or a voice you have permission to use.</p>`
           : localV ? `<label for="avGender">The presenter is</label><select class="f" id="avGender"><option value="male" ${a.gender === 'male' ? 'selected' : ''}>A man: male voices only</option><option value="female" ${a.gender === 'female' ? 'selected' : ''}>A woman: female voices only</option><option value="" ${!a.gender ? 'selected' : ''}>Not set: any voice</option></select>
             <label for="localVoice">Voice <small>natural AI voice, made free on your server</small></label><select class="f" id="localVoice"></select><p class="hint">Only voices that match the presenter are offered, here and in every language (Hindi and Hinglish use a matching voice from the visitor's browser). Press Preview to hear it.</p>`
-          : '<p class="hint">Using each visitor\'s browser voice. Install the free local voice (kokoro-js) or set ELEVENLABS_API_KEY for a natural voice.</p>'}
+          : '<p class="hint">Using each visitor\'s browser voice.</p>'}
         </div>
         <div class="row"><button class="btn red" id="saveAv">Save avatar & voice</button></div>
       </div><div class="sticky">

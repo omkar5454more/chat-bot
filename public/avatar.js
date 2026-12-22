@@ -557,7 +557,11 @@
     const video = document.createElement('video'); video.className = 'av-live'; video.autoplay = true; video.playsInline = true; video.muted = true;
     const audioEl = document.createElement('audio'); audioEl.autoplay = true;
     root.append(video, audioEl);
-    let lib = null, client = null, ready = false, pending = null, dead = false;
+    let lib = null, client = null, ready = false, pending = null, dead = false, waitUntil = 0;
+    // Simli allows few live sessions at once, and a failed or abandoned one still counts until it times out.
+    // So after a failure we wait before asking again, and we close the session when the page goes away.
+    const close = () => { const c = client; if (c) c.stop().catch(() => {}); };
+    addEventListener('pagehide', () => { dead = true; close(); });
     // When Simli closes an idle session, the visitor's next tap or key press reconnects it, so the face is back
     // before their next question arrives instead of making that answer wait for the connection.
     const down = () => { const was = ready || client; ready = false; client = null; root.classList.remove('simli-on'); if (was && !dead) rearm(); };
@@ -565,6 +569,7 @@
     function connect() {
       if (ready) return Promise.resolve(true);
       if (pending || dead) return pending || Promise.resolve(false);
+      if (Date.now() < waitUntil) return Promise.resolve(false);
       pending = (async () => {
         lib = lib || (await import('/vendor/simli.mjs')).default;
         const r = await fetch(tokenUrl, { method: 'POST' });
@@ -579,7 +584,12 @@
         if (client !== c) return false;
         ready = true; root.classList.add('simli-on'); audioEl.play().catch(() => {});
         return true;
-      })().catch((e) => { console.warn('[avatar] live lip-sync unavailable:', e && (e.message || e)); down(); return false; }).finally(() => { pending = null; });
+      })().catch((e) => {
+        const msg = String((e && (e.message || e)) || '');
+        console.warn('[avatar] live lip-sync unavailable:', msg);
+        waitUntil = Date.now() + (/RATE LIMIT|429/i.test(msg) ? 100000 : 30000);
+        close(); down(); return false;
+      }).finally(() => { pending = null; });
       return pending;
     }
     const warm = () => { connect(); };
@@ -636,7 +646,7 @@
     const video = document.createElement('video'); video.className = 'av-live'; video.autoplay = true; video.playsInline = true; video.muted = true;
     const audioEl = document.createElement('audio'); audioEl.autoplay = true;
     root.append(video, audioEl);
-    let call = null, conv = null, ready = false, pending = null, dead = false, faceIn = null;
+    let call = null, conv = null, ready = false, pending = null, dead = false, faceIn = null, waitUntil = 0;
     const endConv = () => { if (!conv) return; try { navigator.sendBeacon(startUrl + '/end', new Blob([JSON.stringify({ id: conv.id })], { type: 'application/json' })); } catch {} conv = null; };
     const down = () => { const c = call, was = ready || c; ready = false; call = null; root.classList.remove('simli-on'); endConv(); if (c) c.destroy().catch(() => {}); if (was && !dead) rearm(); };
     function rearm() { removeEventListener('pointerdown', warm); removeEventListener('keydown', warm); addEventListener('pointerdown', warm, { once: true }); addEventListener('keydown', warm, { once: true }); }
@@ -646,6 +656,7 @@
     function connect() {
       if (ready) return Promise.resolve(true);
       if (pending || dead) return pending || Promise.resolve(false);
+      if (Date.now() < waitUntil) return Promise.resolve(false);
       pending = (async () => {
         const D = await loadDaily();
         const r = await fetch(startUrl, { method: 'POST' });
@@ -754,13 +765,16 @@
     } else if (mode === '3d') {
       // 3D character: the orb shows while it loads, and stays if 3D can't run on this device.
       orb = orbRenderer(root, opts.accent);
-      import('/vrmview.js').then((m) => m.mount(root, opts.vrm, opts.accent)).then((r) => { three = r; const c = root.querySelector('canvas'); if (c && c !== root.lastElementChild) c.remove(); }).catch((e) => { console.warn('[avatar] 3D character unavailable:', e && e.message); });
+      import('/vrmview.js').then((m) => m.mount(root, opts.vrm, opts.accent, opts.quality)).then((r) => { three = r; const c = root.querySelector('canvas'); if (c && c !== root.lastElementChild) c.remove(); }).catch((e) => { console.warn('[avatar] 3D character unavailable:', e && e.message); });
     } else if (mode === 'video') {
-      for (const which of ['idle', 'talking']) {
+      // One loop for both (a presenter made from a photo: mouth closed): no second copy to fade to, so no jump.
+      const same = opts.talking.url === opts.idle.url;
+      for (const which of same ? ['idle'] : ['idle', 'talking']) {
         const v = document.createElement('video'); v.className = 'av-loop ' + which; v.src = opts[which].url; v.muted = true; v.loop = true; v.playsInline = true; v.preload = 'auto';
         if (opts[which].poster) v.poster = opts[which].poster;
         root.appendChild(v); if (which === 'idle') idleV = v; else talkV = v;
       }
+      if (same) talkV = idleV;
       idleV.play().catch(() => {});
     } else {
       const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 360 640'); svg.setAttribute('preserveAspectRatio', 'xMidYMid slice'); svg.setAttribute('aria-hidden', 'true');
@@ -844,7 +858,9 @@
         else if (mode === 'animated') renderMouth(parts.mouth, cur);
         else if (mode === 'orb') orb.draw(Math.max(0, Math.min(1, cur.h / 22 + (speaking ? 0 : think * (0.1 + 0.08 * Math.sin(t * 4))))), t, Math.max(talkAmt, think * 0.5), reduce);
         else if (mode === '3d') { if (three) three.draw({ open: Math.max(0, Math.min(1, cur.h / 22)), wide: Math.max(0, Math.min(1, (cur.w - 22) / 6)), round: cur.round, blink: bl, t, talk: talkAmt, still: reduce, ...cue }); else orb.draw(Math.max(0, Math.min(1, cur.h / 22)), t, talkAmt, reduce); }
-        else photo.draw(Math.max(0, Math.min(1.1, cur.h / 22)), cur.w / 22, cur.round, bl, t, talkAmt, reduce, cue);
+        // A still photo can't make a believable open mouth (it looked torn), so the mouth stays closed: she blinks,
+        // breathes and moves her head while the voice plays with captions. Real lip-sync comes from rendered videos.
+        else photo.draw(0, 1, 0, bl, t, talkAmt, reduce, cue);
       }
       if (speaking && words.length && onWord) {
         const ct = clock();
@@ -864,7 +880,7 @@
       else quietT = setTimeout(() => {
         if (speaking) return;
         root.classList.remove('talking'); idleV.play().catch(() => {});
-        setTimeout(() => { if (!speaking) talkV.pause(); }, 450);
+        setTimeout(() => { if (!speaking && talkV !== idleV) talkV.pause(); }, 450);
       }, 1200);
     }
 

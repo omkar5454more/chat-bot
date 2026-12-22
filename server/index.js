@@ -142,12 +142,14 @@ const capLeft = (b) => {
 
 app.get('/api/b/:key/config', wrap(async (req, res) => {
   const b = publicBot(req), clips = q.clips(b.id).filter((c) => c.status === 'ready'), left = capLeft(b), s = b.settings;
-  const role = (r) => clipOut(clips.find((c) => c.role === r));
+  // A face video made from the avatar photo (on the free GPU) is a calm, mouth-closed loop: it serves as both the idle
+  // and the talking loop, so answers without their own video show her listening, never fake lip movement.
+  const role = (r) => clipOut(clips.find((c) => c.role === r) || (r === 'idle' && s.avatar.faceClip ? clips.find((c) => c.id === s.avatar.faceClip) : null));
   // The widget loader on the client's website reads this (public, read-only, no cookies).
   res.set({ 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
   const starters = (s.starters || []).filter(Boolean);
   const fromClips = clips.filter((c) => c.role === 'answer' && c.triggers[0]).map((c) => c.triggers[0]);
-  const { photo, face, vrm, videoFace, videoLips, simliFace, tavusFace, ...av } = s.avatar;
+  const { photo, face, vrm, videoFace, videoLips, simliFace, tavusFace, faceClip, ...av } = s.avatar;
   // The lip-sync sheet, for the chat. Gestures made from a gestures video that has since been replaced or removed are
   // left out (the mouth then shows on the listening video only, until the lip-sync is built again).
   const lipsOut = (L, g) => {
@@ -714,9 +716,9 @@ function promotePopular(b) {
 }
 A.get('/bots/:id/render', wrap(async (req, res) => {
   const b = botOf(req); promotePopular(b);
-  const face = faceSource(q.clips(b.id)), jobs = renderJobs(b), ar = autoRenderOf(b);
+  const face = faceSource(q.clips(b.id)), jobs = renderJobs(b), ar = autoRenderOf(b), photo = (b.settings.avatar || {}).photo;
   const popular = new Set(q.clips(b.id).filter((c) => c.origin === 'popular').map((c) => c.id));
-  res.json({ waiting: jobs.length, hasKey: !!b.settings.renderKey, face: face ? { title: face.title, url: '/media/' + face.video } : null, autoRender: ar,
+  res.json({ waiting: jobs.length, hasKey: !!b.settings.renderKey, face: face ? { title: face.title, url: '/media/' + face.video } : null, photo: photo ? '/media/' + photo : null, autoRender: ar,
     jobs: jobs.slice(0, 50).map((j) => ({ type: j.type, id: j.id, title: j.title, popular: j.type === 'clip' && popular.has(j.id) })),
     made: db.prepare("SELECT COUNT(*) n FROM clips WHERE bot_id=? AND role='answer' AND video IS NOT NULL AND (origin='popular' OR id IN (SELECT clip_id FROM learned WHERE bot_id=? AND clip_id IS NOT NULL))").get(b.id, b.id).n });
 }));
@@ -737,7 +739,9 @@ function renderBot(req) {
 app.get('/api/render/jobs', wrap(async (req, res) => {
   const b = renderBot(req); promotePopular(b);
   const face = faceSource(q.clips(b.id)), av = b.settings.avatar || {};
-  res.json({ bot: b.name, voice: av.localVoice || local.DEFAULT_VOICE, face: face ? '/media/' + face.video : null, maxSeconds: b.limits.clipMaxSeconds, jobs: renderJobs(b).slice(0, 100) });
+  // No presenter video yet but an avatar photo: the notebook first makes one from the photo (LivePortrait) and sends it to /api/render/face/0.
+  res.json({ bot: b.name, voice: av.localVoice || local.DEFAULT_VOICE, face: face ? '/media/' + face.video : null, photo: !face && av.photo ? '/media/' + av.photo : null,
+    driver: '/render/idle-driver.mp4', maxSeconds: b.limits.clipMaxSeconds, jobs: renderJobs(b).slice(0, 100) });
 }));
 app.post('/api/render/:type/:id', (req, res, next) => { try { req.renderBot = renderBot(req); next(); } catch (e) { err(res, e.status || 500, e.message); } }, upload.single('video'), wrap(async (req, res) => {
   const b = req.renderBot, id = +req.params.id, drop = () => req.file && fs.rm(req.file.path, () => {});
@@ -775,6 +779,20 @@ app.post('/api/render/:type/:id', (req, res, next) => { try { req.renderBot = re
     const sort = (db.prepare('SELECT MAX(sort) m FROM clips WHERE bot_id=?').get(b.id).m || 0) + 1;
     const cid = db.prepare("INSERT INTO clips (bot_id, title, role, pages, triggers, say, status, duration, sort, origin, created_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?)")
       .run(b.id, 'Avatar: gestures (mouth closed)', 'gesture', '', '[]', '', info.duration, sort, 'gesture:' + t.id, Date.now()).lastInsertRowid;
+    fs.renameSync(req.file.path, jobs.incomingPath(cid)); jobs.enqueue(cid);
+    return res.json({ ok: true, clip: cid });
+  }
+  if (req.params.type === 'face') {
+    // The presenter loop made from the avatar photo. Becomes the bot's talking (and idle) video.
+    if (faceSource(q.clips(b.id))) { drop(); throw fail(409, 'This bot already has a presenter video.'); }
+    const info = await acceptVideo(b, req.file);
+    const sort = (db.prepare('SELECT MAX(sort) m FROM clips WHERE bot_id=?').get(b.id).m || 0) + 1;
+    const cid = db.prepare('INSERT INTO clips (bot_id, title, role, pages, triggers, say, status, duration, sort, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(b.id, 'Presenter (made from photo)', 'talking', '', '[]', '', 'queued', info.duration, sort, Date.now()).lastInsertRowid;
+    const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
+    cur.avatar = { ...(cur.avatar || {}), faceClip: cid };
+    if (['photo', 'orb', 'video'].includes(cur.avatar.mode)) cur.avatar.mode = 'video';
+    db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
     fs.renameSync(req.file.path, jobs.incomingPath(cid)); jobs.enqueue(cid);
     return res.json({ ok: true, clip: cid });
   }

@@ -250,3 +250,6 @@ button{cursor:pointer}
 /* stop button: only while something is playing */
 #stopPlay{display:none}
 .stage.playing #stopPlay,.stage.talking #stopPlay{display:grid}
+/* links in the assistant's replies */
+.m .lnk{color:var(--blue);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px;overflow-wrap:anywhere}
+.m .lnk:hover{text-decoration-thickness:2px}
