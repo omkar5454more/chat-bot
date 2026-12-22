@@ -121,6 +121,7 @@ How to reach the team: ${contact || 'the contact page on this website'}.
 
 How to answer:
 - Use ONLY the company profile, video clips, taught answers and knowledge excerpts below. They come from ${company}'s own website. Every fact you say (services, prices, clients, results, numbers, names, team, locations, process, timelines, policies, contact details) must be stated in them. Never add anything from your own general knowledge, never guess, never fill gaps, and never invent prices, names, numbers, clients, guarantees, schedules or ways of working.
+- Job titles and labels in the sources are stated facts: a person listed as "Founder" or "Co-Founder" founded ${company}, a person listed as "CEO" leads it, and so on. Answer who-questions about the team from such lists, naming everyone who fits (for "who founded it", every founder and co-founder).
 - Never claim ${company} does NOT do or offer something unless the sources say so; if a service or detail isn't mentioned, say you don't have that detail (not that we don't do it).
 - Don't explain general terms or concepts (what a CRM is, how SEO works) from your own knowledge: say what the sources say ${company} does with it, and nothing more.
 - If the sources don't cover the question, say plainly that you don't have that detail, then point to the most relevant page from WEBSITE PAGES where they can check (e.g. "You can see more on markiverse.com/services") and offer to connect them with the team; set sure to false. If no page fits, offer the team only.
@@ -176,10 +177,29 @@ function detectLang(text, lang) {
 }
 const cleanLang = (j) => { const l = String(j.lang || 'en').toLowerCase().slice(0, 12); return { lang: /^[a-z]{2,3}(-[a-z0-9]+)?$/.test(l) ? l : 'en', say: l.startsWith('en') ? '' : String(j.say || '').trim().slice(0, 1200) }; };
 
-function retrieve(botId, question, k = 6) {
+// Words a visitor uses for a common company question, and the words websites use for the answer. A question about the
+// "CEO" should find the "Founder & CEO" in the leadership list, not testimonials that mention other companies' CEOs.
+const RELATED = [
+  [/\b(ceo|coo|cto|cfo|founder|founders|founded|co-?founders?|co-?founded|owner|owners|owns|leader|leaders|leadership|head|boss|management|director|directors|md|chairman)\b/i, 'founder ceo co-founder leadership executive'],
+  [/\b(price|prices|pricing|cost|costs|charge|charges|fee|fees|rate|rates|budget|package|packages|quote)\b/i, 'pricing price cost plans packages'],
+  [/\b(contact|call|phone|email|mail|whatsapp|reach|number)\b/i, 'contact email phone whatsapp call'],
+  [/\b(where|location|located|office|offices|address|city|based)\b/i, 'office offices location address studios'],
+  [/\b(team|staff|employees|people|crew|who works)\b/i, 'team leadership crew people'],
+  [/\b(clients|customers|worked with|portfolio|case stud(y|ies)|your work|past work|previous work)\b/i, 'clients case studies results'],
+];
+const expand = (s) => { const t = String(s || ''); return [t, ...RELATED.filter(([re]) => re.test(t)).map(([, w]) => w)].join(' '); };
+
+// The knowledge passages for a question. followUp: the visitor's previous message, for questions like "how much is
+// it?". The question itself is searched on its own first, and the follow-up only adds a few passages: mixing them
+// in one search let a general earlier question ("What does Markiverse do?") push out the passage the new one needs.
+function retrieve(botId, question, k = 6, followUp = '') {
   const docs = [];
   for (const kb of q.kb(botId)) chunk(kb.text).forEach((text, i) => docs.push({ text, title: kb.title, i }));
-  return bm25(docs, question, k);
+  const own = bm25(docs, expand(question), k);
+  if (!String(followUp || '').trim()) return own;
+  const seen = new Set(own.map((d) => d.title + '#' + d.i));
+  const more = bm25(docs, expand(question + ' ' + followUp), k).filter((d) => !seen.has(d.title + '#' + d.i)).slice(0, 2);
+  return [...own, ...more];
 }
 
 // Instant replies for greetings and thanks: no AI call, no waiting.
@@ -212,7 +232,7 @@ function localAnswer(bot, clips, learned, question) {
   let best = null;
   const consider = (s, ans) => { if (s > (best ? best.s : 0)) best = { s, ...ans }; };
   for (const l of learned) consider(overlap(question, l.q), { clip: l.clip_id || 0, reply: l.a });
-  for (const c of clips) if (c.status === 'ready') consider(Math.max(overlap(question, c.title), ...c.triggers.map((t) => overlap(question, t)), 0), { clip: c.id, reply: c.say ? c.say.split(/(?<=[.!?])\s/)[0] : c.title });
+  for (const c of clips) if (c.status === 'ready') consider(Math.max(overlap(question, c.title), ...c.triggers.map((t) => overlap(question, t)), 0), { clip: c.id, reply: c.video ? (c.say ? c.say.split(/(?<=[.!?])\s/)[0] : c.title) : c.say || c.title });
   if (best && best.s >= 0.6) return { clip: best.clip, reply: best.reply, sure: best.s >= 0.75, intent: guessIntent(question), followups: [], source: 'match' };
   const hit = retrieve(bot.id, question)[0];
   if (hit && hit.score > 2) return { clip: 0, reply: kbReply(hit.text, question), sure: false, intent: guessIntent(question), followups: [], source: 'kb' };
@@ -231,7 +251,7 @@ const RETRY = (lang) => `
 ${lang === 'en' ? 'IMPORTANT: your previous answer was in Hinglish. The visitor wrote in English: write reply, points and followups in English only.' : `IMPORTANT: your previous answer was in English. Write reply, points and followups in ${lang === 'hi' ? 'Hindi' : 'Hinglish (Hindi in Roman letters)'}.`}`;
 
 async function askAI(bot, clips, learned, question, history, page, lang, extra = {}) {
-  const excerpts = retrieve(bot.id, question + ' ' + history.filter((h) => h.role === 'user').slice(-1).map((h) => h.text).join(' '));
+  const excerpts = retrieve(bot.id, question, 6, history.filter((h) => h.role === 'user').slice(-1).map((h) => h.text).join(' '));
   const recent = history.slice(-6).map((h) => `${h.role === 'bot' ? 'You' : 'Visitor'}: ${String(h.text).slice(0, 400)}`).join('\n');
   const user = `${page && page.title ? `The visitor is on this page: ${page.title} (${page.url})\n\n` : ''}KNOWLEDGE EXCERPTS:\n${excerpts.length ? excerpts.map((e) => `[${e.title}]\n${e.text}`).join('\n\n') : '(none matched)'}\n\nCONVERSATION SO FAR:\n${recent || '(new conversation)'}\n\n${langLine(bot, lang)}\n\nVISITOR: ${question}`;
 
@@ -270,7 +290,8 @@ async function answer(bot, question, history = [], page = null, lang = 'auto', e
   const taught = learned.find((l) => norm(l.q) === n);
   if (taught) return { clip: taught.clip_id || 0, reply: taught.a, sure: true, intent: guessIntent(question), followups: [], source: 'taught' };
   const exact = clips.find((c) => c.status === 'ready' && c.triggers.some((t) => norm(t) === n));
-  if (exact) return { clip: exact.id, reply: exact.say ? exact.say.split(/(?<=[.!?])\s/)[0] : exact.title, sure: true, intent: 'info', followups: [], source: 'exact' };
+  // A clip with a video speaks for itself (the reply is only its caption line); a written-only clip is spoken in full.
+  if (exact) return { clip: exact.id, reply: exact.video ? (exact.say ? exact.say.split(/(?<=[.!?])\s/)[0] : exact.title) : exact.say || exact.title, sure: true, intent: 'info', followups: [], source: 'exact' };
   const st = smallTalk(bot, question, lang);
   if (st) return { clip: 0, reply: st.reply, sure: true, intent: 'info', followups: st.followups, source: 'smalltalk' };
 

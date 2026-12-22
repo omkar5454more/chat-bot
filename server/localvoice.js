@@ -35,7 +35,7 @@ function load() {
       worker.on('message', (m) => {
         if ('ready' in m) { if (m.ready) { console.log(`[voice] local voice ready in ${((Date.now() - t0) / 1000).toFixed(1)} s`); ok(); } else bad(new Error(m.error)); return; }
         const j = jobs.get(m.id); if (!j) return; jobs.delete(m.id);
-        if (m.error) j.bad(new Error(m.error)); else j.ok(m.seconds);
+        if (m.error) j.bad(new Error(m.error)); else j.ok({ seconds: m.seconds, rms: m.rms });
       });
       worker.on('error', (e) => { bad(e); for (const j of jobs.values()) j.bad(e); jobs.clear(); });
       worker.on('exit', () => { ttsP = null; worker = null; for (const j of jobs.values()) j.bad(new Error('voice worker stopped')); jobs.clear(); });
@@ -82,13 +82,63 @@ function parts(text) {
 }
 
 
-// Rough per-character timing across the audio, for lip movement and captions (Kokoro gives no timestamps).
-function align(text, seconds) {
-  const chars = [...text], w = chars.map((ch) => (/\s/.test(ch) ? 0.6 : /[.,!?;:]/.test(ch) ? 2.2 : 1));
-  const lead = Math.min(0.12, seconds * 0.04), tail = Math.min(0.25, seconds * 0.06), k = (seconds - lead - tail) / w.reduce((a, b) => a + b, 0);
-  const starts = [], ends = []; let t = lead;
-  for (const x of w) { starts.push(+t.toFixed(3)); t += x * k; ends.push(+t.toFixed(3)); }
-  return { chars: chars.join(''), starts, ends };
+/* Per-character timing for lip movement and captions. Kokoro gives no timestamps, so it is taken from the sound
+   itself: rms is how loud the voice is every 10 ms. Where it goes quiet for a while is a real pause (a comma, a full
+   stop, a breath), and the letters are spread over the speaking time only, so each word lands where it is really
+   said instead of drifting across the pauses. Vowels get a little more time than consonants, as in speech.
+   Also returns env: the loudness, 0..100 every 10 ms, so the face can plan the mouth ahead instead of reacting. */
+const PAUSE = 12; // 120 ms of quiet is a pause; shorter dips are inside words
+function align(text, seconds, rms) {
+  const chars = [...text];
+  if (!rms || rms.length < 5) { // no sound data: an even spread, as before
+    const w = chars.map((ch) => (/\s/.test(ch) ? 0.6 : /[.,!?;:]/.test(ch) ? 2.2 : 1));
+    const lead = Math.min(0.12, seconds * 0.04), tail = Math.min(0.25, seconds * 0.06), k = (seconds - lead - tail) / w.reduce((a, b) => a + b, 0);
+    const starts = [], ends = []; let t = lead;
+    for (const x of w) { starts.push(+t.toFixed(3)); t += x * k; ends.push(+t.toFixed(3)); }
+    return { chars: chars.join(''), starts, ends };
+  }
+  const sorted = [...rms].sort((a, b) => a - b), top = sorted[Math.floor(sorted.length * 0.95)] || 1e-6;
+  const env = rms.map((v) => Math.min(1, v / top));
+  // speaking frames: louder than a whisper; quiet runs shorter than PAUSE stay part of the speech
+  const on = env.map((v) => v > 0.1);
+  for (let i = 0; i < on.length;) {
+    if (on[i]) { i++; continue; }
+    let j = i; while (j < on.length && !on[j]) j++;
+    if (i > 0 && j < on.length && j - i < PAUSE) for (let k = i; k < j; k++) on[k] = true;
+    i = j;
+  }
+  const V = []; on.forEach((x, i) => { if (x) V.push(i); });
+  if (V.length < 3) return align(text, seconds, null);
+  const w = chars.map((ch) => (/[aeiouy]/i.test(ch) ? 1.25 : /[\p{L}\p{N}]/u.test(ch) ? 0.9 : /\s/.test(ch) ? 0.3 : 0));
+  const W = w.reduce((a, b) => a + b, 0) || 1, NV = V.length;
+  // a place on the speaking-only timeline -> seconds in the audio
+  const at = (pos) => { if (pos >= NV) return (V[NV - 1] + 1) / 100; const i = Math.floor(pos); return (V[i] + (pos - i)) / 100; };
+  const starts = [], ends = []; let c = 0;
+  for (const x of w) {
+    const a = (c / W) * NV, b = ((c + x) / W) * NV; c += x;
+    const s = at(a), e = x ? Math.max(s, at(Math.max(a, b - 1e-6))) : s;
+    starts.push(+s.toFixed(3)); ends.push(+Math.min(seconds, e).toFixed(3));
+  }
+  return { chars: chars.join(''), starts, ends, env: env.map((v) => Math.round(v * 100)) };
+}
+
+// The loudness every 10 ms of a WAV file this voice wrote (for clips made before the timeline was kept).
+function wavRms(file) {
+  const b = fs.readFileSync(file); if (b.toString('latin1', 0, 4) !== 'RIFF') return null;
+  let p = 12, fmt = null;
+  while (p + 8 <= b.length) {
+    const id = b.toString('latin1', p, p + 4), n = b.readUInt32LE(p + 4), d = p + 8;
+    if (id === 'fmt ') fmt = { tag: b.readUInt16LE(d), ch: b.readUInt16LE(d + 2), rate: b.readUInt32LE(d + 4), bits: b.readUInt16LE(d + 14) };
+    if (id === 'data' && fmt) {
+      const bytes = fmt.bits / 8, frames = Math.floor(Math.min(n, b.length - d) / (bytes * fmt.ch)), step = Math.max(1, Math.round(fmt.rate / 100)), out = [];
+      const read = fmt.tag === 3 && fmt.bits === 32 ? (i) => b.readFloatLE(d + i * 4 * fmt.ch) : fmt.bits === 16 ? (i) => b.readInt16LE(d + i * 2 * fmt.ch) / 32768 : null;
+      if (!read) return null;
+      for (let i = 0; i < frames; i += step) { let s = 0; const e = Math.min(frames, i + step); for (let j = i; j < e; j++) { const v = read(j); s += v * v; } out.push(Math.sqrt(s / (e - i))); }
+      return out;
+    }
+    p = d + n + (n & 1);
+  }
+  return null;
 }
 
 // Returns { url, alignment, seconds, cached }. The same sentence asked twice at once is made once.
@@ -115,7 +165,12 @@ async function speak_(text, voice) {
   const id = 'k-' + crypto.createHash('sha1').update([DTYPE, voice, text].join('|')).digest('hex');
   const mp3 = path.join(cfg.dirs.tts, id + '.mp3'), wav = path.join(cfg.dirs.tts, id + '.wav'), meta = path.join(cfg.dirs.tts, id + '.json');
   if (fs.existsSync(meta)) {
-    if (fs.existsSync(wav)) return { url: '/tts/' + id + '.wav', ...JSON.parse(fs.readFileSync(meta, 'utf8')), cached: true };
+    if (fs.existsSync(wav)) {
+      const m = JSON.parse(fs.readFileSync(meta, 'utf8'));
+      // made before the mouth timeline was kept: work it out from the sound once, and keep it
+      if (m.alignment && !m.alignment.env) { try { const r = wavRms(wav); if (r) { m.alignment = align(text, m.seconds, r); fs.writeFileSync(meta, JSON.stringify(m)); } } catch {} }
+      return { url: '/tts/' + id + '.wav', ...m, cached: true };
+    }
     if (fs.existsSync(mp3)) return { url: '/tts/' + id + '.mp3', ...JSON.parse(fs.readFileSync(meta, 'utf8')), cached: true }; // made before WAV was the default
   }
   // Shared hosts: another copy may already have made this exact clip; reuse it instead of making it again.
@@ -125,9 +180,9 @@ async function speak_(text, voice) {
   return gate.run(async () => {
     // Served as the WAV the model writes: converting to MP3 cost ~0.5 s per sentence before the visitor heard anything.
     const tmp = wav + '.part';
-    const seconds = await generate(text, voice, tmp);
+    const { seconds, rms } = await generate(text, voice, tmp);
     fs.renameSync(tmp, wav);
-    const alignment = align(text, seconds);
+    const alignment = align(text, seconds, rms);
     fs.writeFileSync(meta, JSON.stringify({ alignment, seconds }));
     // Shared after the answer is sent, so the visitor doesn't wait for the upload.
     if (cfg.shared) setTimeout(() => { try { files().putBlob('_tts/' + id + '.wav', fs.readFileSync(wav)); files().putBlob('_tts/' + id + '.json', Buffer.from(JSON.stringify({ alignment, seconds }))); } catch (e) { console.error('[voice] share', e.message); } }, 0);

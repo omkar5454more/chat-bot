@@ -148,6 +148,13 @@ app.get('/api/b/:key/config', wrap(async (req, res) => {
   const starters = (s.starters || []).filter(Boolean);
   const fromClips = clips.filter((c) => c.role === 'answer' && c.triggers[0]).map((c) => c.triggers[0]);
   const { photo, face, vrm, videoFace, videoLips, simliFace, tavusFace, ...av } = s.avatar;
+  // The lip-sync sheet, for the chat. Gestures made from a gestures video that has since been replaced or removed are
+  // left out (the mouth then shows on the listening video only, until the lip-sync is built again).
+  const lipsOut = (L, g) => {
+    const o = { ...L, sheet: '/media/' + L.sheet };
+    if (L.gesture && (!g || g.url !== L.gesture)) { delete o.tp; delete o.tc; delete o.gesture; }
+    return o;
+  };
   // Live lip-sync (Simli) needs the key and a voice made on this server (its audio drives the face).
   // Without them the bot falls back to the presenter videos, or the orb.
   const simliOn = av.mode === 'simli' && simliReady(b, left);
@@ -157,7 +164,7 @@ app.get('/api/b/:key/config', wrap(async (req, res) => {
   if (av.mode === 'tavus' && !tavusOn) av.mode = role('idle') && role('talking') ? 'video' : 'orb';
   res.json({
     name: b.name, company: s.company || b.name, greeting: s.greeting, tagline: s.tagline, accent: s.accent, position: s.position,
-    avatar: tavusOn ? { ...av, mode: 'tavus', tavusUrl: `/api/b/${b.key}/tavus` } : simliOn ? { ...av, mode: 'simli', simliToken: `/api/b/${b.key}/simli` } : { ...av, mode: av.mode === 'photo' && !(photo && face) ? 'orb' : (av.mode === 'video' || av.mode === 'orb') && role('idle') && role('talking') ? 'video' : av.mode === 'video' ? 'orb' : av.mode === '3d' && !vrm ? 'orb' : av.mode, vrm: vrm ? '/media/' + vrm : null, photo: photo ? '/media/' + photo : null, face: photo ? face : null, idle: role('idle'), talking: role('talking'), videoFace: role('idle') ? videoFace || null : null, videoLips: role('idle') && videoLips ? { ...videoLips, sheet: '/media/' + videoLips.sheet } : null },
+    avatar: tavusOn ? { ...av, mode: 'tavus', tavusUrl: `/api/b/${b.key}/tavus` } : simliOn ? { ...av, mode: 'simli', simliToken: `/api/b/${b.key}/simli` } : { ...av, mode: av.mode === 'photo' && !(photo && face) ? 'orb' : (av.mode === 'video' || av.mode === 'orb') && role('idle') && role('talking') ? 'video' : av.mode === 'video' ? 'orb' : av.mode === '3d' && !vrm ? 'orb' : av.mode, vrm: vrm ? '/media/' + vrm : null, photo: photo ? '/media/' + photo : null, face: photo ? face : null, idle: role('idle'), talking: role('talking'), videoFace: role('idle') ? videoFace || null : null, videoLips: videoLips && videoLips.sheet && role('idle') && (!videoLips.idle || (videoLips.idle === role('idle').url && role('talking') && videoLips.talking === role('talking').url)) ? lipsOut(videoLips, role('gesture')) : null },
     intro: clipOut(pageClip(clips, req.query.page)) || role('intro'),
     pageVideo: !!pageClip(clips, req.query.page),
     fullVideo: !!s.fullVideo, subtitles: s.subtitles !== false,
@@ -402,7 +409,7 @@ const botOf = (req) => { const b = q.botById(+req.params.id); if (!b) throw fail
 const upload = multer({ dest: cfg.dirs.incoming, limits: { fileSize: cfg.limits.uploadMaxMB * 1024 * 1024 } });
 const textUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 20 } });
 const lines = (v) => (Array.isArray(v) ? v : String(v || '').split('\n')).map((s) => String(s).trim()).filter(Boolean).slice(0, 30);
-const ROLES = ['answer', 'intro', 'page', 'fallback', 'idle', 'talking'];
+const ROLES = ['answer', 'intro', 'page', 'fallback', 'idle', 'talking', 'gesture'];
 
 function usageView(b) {
   const u = q.usage(b.id), L = b.limits;
@@ -448,6 +455,7 @@ A.patch('/bots/:id', wrap(async (req, res) => {
     if ('subtitles' in s) out.subtitles = !!s.subtitles;
     if ('leadForm' in s) out.leadForm = !!s.leadForm;
     if (['auto', 'ask', 'off'].includes(s.tour)) out.tour = s.tour;
+    if (s.autoRender && typeof s.autoRender === 'object') out.autoRender = { on: s.autoRender.on !== false, min: Math.max(2, Math.min(20, +s.autoRender.min || 2)) };
     if ('starters' in s) out.starters = lines(s.starters).map((x) => x.slice(0, 80)).slice(0, 6);
     if (/^#[0-9a-f]{6}$/i.test(s.accent || '')) out.accent = s.accent;
     if (s.avatar && typeof s.avatar === 'object') {
@@ -654,13 +662,63 @@ A.post('/bots/:id/draft', wrap(async (req, res) => { const b = botOf(req); res.j
 // The notebook signs in with a render key: "<bot key>.<secret>"; only a hash of the secret is stored.
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const faceSource = (clips) => ['talking', 'idle'].map((r) => clips.find((c) => c.role === r && c.status === 'ready' && c.video)).find(Boolean);
+// The talking video with the mouth closed (lip-synced to silence): the live avatar plays it while it speaks, so the
+// real gestures show without the original words moving the jaw under the pasted mouth. Made once per talking video,
+// unless a gestures video is already there (made earlier, or uploaded by the owner).
+const GESTURE_SECS = 32;
+function gestureJob(b) {
+  const clips = q.clips(b.id), talking = clips.find((c) => c.role === 'talking' && c.status === 'ready' && c.video);
+  if (!talking || clips.some((c) => c.role === 'gesture' && c.status !== 'failed')) return [];
+  return [{ type: 'gesture', id: talking.id, title: 'Your talking video with the mouth closed (for gestures while speaking)', text: '', seconds: Math.min(GESTURE_SECS, Math.floor(talking.duration) || GESTURE_SECS) }];
+}
 const renderJobs = (b) => [
+  ...gestureJob(b),
   ...q.clips(b.id).filter((c) => c.role === 'answer' && c.status === 'ready' && !c.video && c.say.trim()).map((c) => ({ type: 'clip', id: c.id, title: c.title, text: c.say })),
   ...q.learned(b.id).filter((l) => !l.clip_id && l.a.trim()).map((l) => ({ type: 'taught', id: l.id, title: l.q, text: l.a })),
 ];
+// Popular answers get a face video too. An AI answer is written fresh for each question, so it can't be lip-synced
+// while the visitor waits (that takes minutes on a GPU). But when different visitors keep asking the same thing and
+// get a confident answer nobody marked "Not helpful", that answer is kept as a written answer clip: from then on that
+// question gets exactly these words (spoken by the avatar), and the notebook turns them into a lip-synced video.
+const AUTO_MAX = 40; // at most this many automatic clips per bot, so the GPU queue stays short
+const plain = (s) => /^[\x20-\x7E‘-”–—…₹\s]*$/.test(String(s || ''));
+// answers the AI wrote (logged under the provider's name, or 'cache' when the same words were served again)
+const AI_SOURCES = new Set(['gemini', 'claude', 'cache']);
+const autoRenderOf = (b) => { const a = b.settings.autoRender || {}; return { on: a.on !== false, min: Math.max(2, Math.min(20, +a.min || 2)) }; };
+function popularAnswers(b) {
+  const ar = autoRenderOf(b), clips = q.clips(b.id);
+  const taken = new Set([...clips.flatMap((c) => c.triggers.map(U.norm)), ...q.learned(b.id).map((l) => U.norm(l.q))]);
+  const rows = db.prepare("SELECT q, a, session, source, sure, rating, clip_id, created_at FROM log WHERE bot_id=? AND created_at>? ORDER BY id").all(b.id, Date.now() - 90 * 864e5);
+  const groups = new Map();
+  for (const r of rows) {
+    const n = U.norm(r.q); if (!n || taken.has(n)) continue;
+    const g = groups.get(n) || { n, sessions: new Set(), texts: new Set(), a: '', at: 0, bad: false };
+    if (r.rating < 0) g.bad = true; // someone said it wasn't helpful: the inbox handles it, not a video
+    if (AI_SOURCES.has(r.source) && r.sure && !r.clip_id && plain(r.q) && plain(r.a) && r.a.length > 20) {
+      g.sessions.add(r.session); g.texts.add(r.q.trim()); if (r.created_at >= g.at) { g.a = r.a.trim(); g.at = r.created_at; }
+    }
+    groups.set(n, g);
+  }
+  return [...groups.values()].filter((g) => !g.bad && g.a && g.sessions.size >= ar.min).sort((x, y) => y.sessions.size - x.sessions.size || y.at - x.at);
+}
+function promotePopular(b) {
+  const ar = autoRenderOf(b); if (!ar.on) return 0;
+  const room = AUTO_MAX - db.prepare("SELECT COUNT(*) n FROM clips WHERE bot_id=? AND origin='popular'").get(b.id).n;
+  if (room <= 0) return 0;
+  const pick = popularAnswers(b).slice(0, room); if (!pick.length) return 0;
+  let sort = (db.prepare('SELECT MAX(sort) m FROM clips WHERE bot_id=?').get(b.id).m || 0);
+  const ins = db.prepare("INSERT INTO clips (bot_id, title, role, pages, triggers, say, status, duration, sort, origin, created_at) VALUES (?,?,?,?,?,?,'ready',0,?,'popular',?)");
+  for (const g of pick) { const texts = [...g.texts]; ins.run(b.id, texts[texts.length - 1].slice(0, 120), 'answer', '', JSON.stringify(texts.slice(-10)), g.a.slice(0, 8000), ++sort, Date.now()); }
+  q.bumpKb(b.id);
+  return pick.length;
+}
 A.get('/bots/:id/render', wrap(async (req, res) => {
-  const b = botOf(req), face = faceSource(q.clips(b.id));
-  res.json({ waiting: renderJobs(b).length, hasKey: !!b.settings.renderKey, face: face ? { title: face.title, url: '/media/' + face.video } : null });
+  const b = botOf(req); promotePopular(b);
+  const face = faceSource(q.clips(b.id)), jobs = renderJobs(b), ar = autoRenderOf(b);
+  const popular = new Set(q.clips(b.id).filter((c) => c.origin === 'popular').map((c) => c.id));
+  res.json({ waiting: jobs.length, hasKey: !!b.settings.renderKey, face: face ? { title: face.title, url: '/media/' + face.video } : null, autoRender: ar,
+    jobs: jobs.slice(0, 50).map((j) => ({ type: j.type, id: j.id, title: j.title, popular: j.type === 'clip' && popular.has(j.id) })),
+    made: db.prepare("SELECT COUNT(*) n FROM clips WHERE bot_id=? AND role='answer' AND video IS NOT NULL AND (origin='popular' OR id IN (SELECT clip_id FROM learned WHERE bot_id=? AND clip_id IS NOT NULL))").get(b.id, b.id).n });
 }));
 A.post('/bots/:id/render-key', wrap(async (req, res) => {
   const b = botOf(req), secret = crypto.randomBytes(24).toString('base64url');
@@ -677,7 +735,8 @@ function renderBot(req) {
   return b;
 }
 app.get('/api/render/jobs', wrap(async (req, res) => {
-  const b = renderBot(req), face = faceSource(q.clips(b.id)), av = b.settings.avatar || {};
+  const b = renderBot(req); promotePopular(b);
+  const face = faceSource(q.clips(b.id)), av = b.settings.avatar || {};
   res.json({ bot: b.name, voice: av.localVoice || local.DEFAULT_VOICE, face: face ? '/media/' + face.video : null, maxSeconds: b.limits.clipMaxSeconds, jobs: renderJobs(b).slice(0, 100) });
 }));
 app.post('/api/render/:type/:id', (req, res, next) => { try { req.renderBot = renderBot(req); next(); } catch (e) { err(res, e.status || 500, e.message); } }, upload.single('video'), wrap(async (req, res) => {
@@ -704,6 +763,21 @@ app.post('/api/render/:type/:id', (req, res, next) => { try { req.renderBot = re
     fs.renameSync(req.file.path, jobs.incomingPath(cid)); jobs.enqueue(cid);
     return res.json({ ok: true, clip: cid });
   }
+  if (req.params.type === 'gesture') {
+    const t = q.clip(b.id, id);
+    if (!t || t.role !== 'talking') { drop(); throw fail(404, 'That talking video was replaced. Run the notebook again.'); }
+    const info = await acceptVideo(b, req.file);
+    // one gestures video at a time: the new one replaces any earlier one
+    for (const old of q.clips(b.id).filter((c) => c.role === 'gesture')) {
+      db.prepare('DELETE FROM clips WHERE id=?').run(old.id);
+      for (const f of [old.video, old.poster, old.video && old.video.replace(/\.mp4$/, '.mp3')]) if (f) { fs.rm(path.join(cfg.dirs.media, f), () => {}); files.remove(f); }
+    }
+    const sort = (db.prepare('SELECT MAX(sort) m FROM clips WHERE bot_id=?').get(b.id).m || 0) + 1;
+    const cid = db.prepare("INSERT INTO clips (bot_id, title, role, pages, triggers, say, status, duration, sort, origin, created_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?)")
+      .run(b.id, 'Avatar: gestures (mouth closed)', 'gesture', '', '[]', '', info.duration, sort, 'gesture:' + t.id, Date.now()).lastInsertRowid;
+    fs.renameSync(req.file.path, jobs.incomingPath(cid)); jobs.enqueue(cid);
+    return res.json({ ok: true, clip: cid });
+  }
   drop(); throw fail(404, 'Unknown job type.');
 }));
 
@@ -721,6 +795,69 @@ A.post('/bots/:id/avatar-photo', imgUpload.single('photo'), wrap(async (req, res
   cur.avatar = { ...(cur.avatar || {}), photo: b.id + '/' + name, face: null };
   db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
   res.json({ url: '/media/' + b.id + '/' + name });
+}));
+
+// ---- real-person lip-sync: the mouth sheet built in the owner's browser (public/lipsheet.js) from the two presenter videos.
+// The sheet is a WebP/PNG of real mouths; meta says where the mouth sits and how the head moves in the listening video.
+function lipMeta(m, idleUrl, talkUrl, mouthUrls = [], gestureUrl = '') {
+  const num = (v, lo, hi) => typeof v === 'number' && isFinite(v) && v >= lo && v <= hi;
+  if (!m || typeof m !== 'object') return null;
+  if (![m.x, m.y].every((v) => num(v, -2000, 4000)) || !num(m.w, 8, 1500) || !num(m.h, 8, 1500) || !num(m.u, 1, 2) || !num(m.fps, 1, 60)) return null;
+  if (!Array.isArray(m.base) || !m.base.length || m.base.length > 2000 || !m.base.every((b) => Array.isArray(b) && b.length === 2 && b.every((v) => num(v, -1000, 1000)))) return null;
+  if (!Array.isArray(m.tiles) || !m.tiles.length || m.tiles.length > 120) return null;
+  const tiles = m.tiles.map((t) => (Array.isArray(t) && num(t[0], 0, 20) && num(t[1], 0, 16384) && num(t[2], 0, 16384) ? [t[0] | 0, t[1] | 0, t[2] | 0, num(t[3], 0, 1) ? +t[3].toFixed(2) : 0, num(t[4], 0, 1) ? +t[4].toFixed(2) : 0] : null));
+  if (tiles.some((t) => !t) || !tiles.some((t) => t[0] > 0)) return null;
+  // made from the presenter videos that are live now (a sheet from older videos would paste the wrong mouth)
+  if (m.idle !== idleUrl || m.talking !== talkUrl) return null;
+  // lip: [cx, cy, rx, ry] where the lips sit in the box (fractions); optional
+  const lip = Array.isArray(m.lip) && m.lip.length === 4 && m.lip.every((v) => num(v, 0, 1)) ? m.lip.map((v) => +v.toFixed(3)) : undefined;
+  // Optional, together: the talking video plays while speaking, with the mouths pasted on it. c: the mouth's centre on
+  // the listening video; tp: per talking-video frame [x, y, size, tilt, facing]; tc: its typical [x, y, size].
+  let talk = {};
+  const c = Array.isArray(m.c) && m.c.length === 2 && m.c.every((v) => num(v, -2000, 4000)) ? m.c : null;
+  const tc = Array.isArray(m.tc) && m.tc.length === 3 && num(m.tc[0], -2000, 4000) && num(m.tc[1], -2000, 4000) && num(m.tc[2], 0.2, 5) ? m.tc : null;
+  const tpOk = (p) => Array.isArray(p) && p.length === 5 && num(p[0], -2000, 4000) && num(p[1], -2000, 4000) && num(p[2], 0.1, 10) && num(p[3], -1.6, 1.6) && num(p[4], 0, 1);
+  if (c && tc && Array.isArray(m.tp) && m.tp.length >= 30 && m.tp.length <= 2000 && m.tp.every(tpOk)) {
+    talk = { c: c.map((v) => +v.toFixed(1)), tc: [+tc[0].toFixed(1), +tc[1].toFixed(1), +tc[2].toFixed(3)], tp: m.tp.map((p) => [+p[0].toFixed(1), +p[1].toFixed(1), +p[2].toFixed(3), +p[3].toFixed(4), +p[4].toFixed(2)]) };
+  }
+  // mouths: the answer video the mouth shapes were taken from, when not the talking video (one of this bot's own)
+  const mouths = typeof m.mouths === 'string' && mouthUrls.includes(m.mouths) ? { mouths: m.mouths } : {};
+  // gesture: the gestures video (mouth closed) the head tracking was made from, when there is one
+  if (talk.tp && typeof m.gesture === 'string' && m.gesture && m.gesture === gestureUrl) talk.gesture = m.gesture;
+  else if (talk.tp && m.gesture) talk = {};
+  return { x: +m.x.toFixed(1), y: +m.y.toFixed(1), w: +m.w.toFixed(1), h: +m.h.toFixed(1), u: +m.u.toFixed(3), fps: m.fps, base: m.base.map((b) => [+b[0].toFixed(1), +b[1].toFixed(1)]), tiles, lip, ...talk, ...mouths, closedWhenSilent: !!m.closedWhenSilent, idle: idleUrl, talking: talkUrl };
+}
+A.post('/bots/:id/avatar-lips', imgUpload.single('sheet'), wrap(async (req, res) => {
+  const b = botOf(req);
+  const drop = () => req.file && fs.rm(req.file.path, () => {});
+  if (!req.file) throw fail(400, 'The mouth sheet is missing.');
+  const head = fs.readFileSync(req.file.path).subarray(0, 12);
+  const ext = head.toString('latin1', 0, 4) === 'RIFF' && head.toString('latin1', 8, 12) === 'WEBP' ? 'webp' : head[0] === 0x89 && head.toString('latin1', 1, 4) === 'PNG' ? 'png' : '';
+  if (!ext) { drop(); throw fail(400, 'The mouth sheet must be a WebP or PNG image.'); }
+  const ready = q.clips(b.id).filter((c) => c.status === 'ready');
+  const idle = clipOut(ready.find((c) => c.role === 'idle')), talking = clipOut(ready.find((c) => c.role === 'talking'));
+  if (!idle || !talking) { drop(); throw fail(400, 'Upload both presenter videos first.'); }
+  const answers = ready.filter((c) => c.role === 'answer').map(clipOut).filter((c) => c && c.url).map((c) => c.url);
+  const gesture = clipOut(ready.find((c) => c.role === 'gesture'));
+  let meta = null; try { meta = lipMeta(JSON.parse(String(req.body.meta || '')), idle.url, talking.url, answers, gesture ? gesture.url : ''); } catch {}
+  if (!meta) { drop(); throw fail(400, 'The lip-sync data was not valid. Reload the page and build it again.'); }
+  const name = 'avatar-lips-' + crypto.randomBytes(4).toString('hex') + '.' + ext, dir = path.join(cfg.dirs.media, String(b.id));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.renameSync(req.file.path, path.join(dir, name));
+  files.save(b.id + '/' + name);
+  const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
+  const old = cur.avatar && cur.avatar.videoLips && cur.avatar.videoLips.sheet; if (old) { fs.rm(path.join(cfg.dirs.media, old), () => {}); files.remove(old); }
+  cur.avatar = { ...(cur.avatar || {}), videoLips: { ...meta, sheet: b.id + '/' + name } };
+  db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
+  res.json({ ok: true, sheet: '/media/' + b.id + '/' + name, tiles: meta.tiles.length });
+}));
+A.delete('/bots/:id/avatar-lips', wrap(async (req, res) => {
+  const b = botOf(req);
+  const cur = J(db.prepare('SELECT settings FROM bots WHERE id=?').get(b.id).settings, {});
+  const old = cur.avatar && cur.avatar.videoLips && cur.avatar.videoLips.sheet; if (old) { fs.rm(path.join(cfg.dirs.media, old), () => {}); files.remove(old); }
+  if (cur.avatar) delete cur.avatar.videoLips;
+  db.prepare('UPDATE bots SET settings=? WHERE id=?').run(JSON.stringify(cur), b.id);
+  res.json({ ok: true });
 }));
 
 // 3D avatar: a .vrm character (VRoid Studio) or a realistic .glb avatar (Avaturn and similar).
